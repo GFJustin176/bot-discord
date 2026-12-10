@@ -16,6 +16,7 @@ import { type GuildAutoplayStore, defaultGuildAutoplayStore } from '../config/gu
 import {
   type AutoplayOptions,
   buildTrackDedupeKey,
+  extractPrimaryArtistKey,
   fetchAutoplayRecommendations,
 } from '../resolvers/autoplay-resolver.js';
 import { logger } from '../utils/logger.js';
@@ -35,6 +36,8 @@ export type AutoplayRecommendationFn = (
 ) => Promise<CompactTrack[]>;
 
 const MAX_AUTOPLAY_HISTORY = 500;
+const AUTOPLAY_LEAD_TIME_MS = 20_000;
+const MAX_RECENT_ARTISTS = 3;
 
 /**
  * Orquestrador de reprodução por servidor Discord (Guild).
@@ -57,9 +60,14 @@ export class GuildSession {
   private ingestAbortController?: AbortController;
   private autoplayAbortController?: AbortController;
   private autoplayInFlight?: Promise<CompactTrack[]>;
+  private autoplayTimer?: ReturnType<typeof setTimeout>;
+  private trackElapsedBeforePauseMs = 0;
+  private trackResumedAtMs?: number;
+  private trackPaused = false;
   private readonly historyIds = new Set<string>();
   private readonly historyKeys = new Set<string>();
   private readonly historyOrder: Array<{ readonly id: string; readonly key: string }> = [];
+  private readonly recentArtists: string[] = [];
   private autoplayEnabled: boolean;
   private readonly autoplayBlacklist: Set<AutoplayBlacklistCategory>;
   private ingestingPlaylistCount = 0;
@@ -170,19 +178,85 @@ export class GuildSession {
     return { active, categories };
   }
 
-  // Ativa ou desativa o modo Autoplay de forma persistente para o servidor e preenche recomendações imediatas se aplicável.
+  // Ativa ou desativa o modo Autoplay de forma persistente para o servidor e agenda recomendação quando aplicável.
   public setAutoplay(enabled: boolean): void {
     this.autoplayEnabled = enabled;
     this.autoplayStore.setAutoplay(this.guildId, enabled);
     if (!enabled) {
+      this.clearAutoplayTimer();
       this.autoplayAbortController?.abort();
       return;
     }
 
     const seed = this.currentTrack ?? this.lastPlayedTrack;
     if (seed) {
-      void this.maybeFillAutoplay(seed);
+      this.scheduleAutoplayForTrack(seed);
     }
+  }
+
+  private clearAutoplayTimer(): void {
+    if (this.autoplayTimer) {
+      clearTimeout(this.autoplayTimer);
+      this.autoplayTimer = undefined;
+    }
+  }
+
+  private getCurrentTrackElapsedMs(): number {
+    if (!this.currentTrack) {
+      return 0;
+    }
+    const runningMs =
+      !this.trackPaused && this.trackResumedAtMs !== undefined
+        ? Math.max(0, Date.now() - this.trackResumedAtMs)
+        : 0;
+    return this.trackElapsedBeforePauseMs + runningMs;
+  }
+
+  private recordRecentArtist(track: CompactTrack): void {
+    const artist = extractPrimaryArtistKey(track);
+    if (!artist) {
+      return;
+    }
+    const existingIdx = this.recentArtists.indexOf(artist);
+    if (existingIdx !== -1) {
+      this.recentArtists.splice(existingIdx, 1);
+    }
+    this.recentArtists.push(artist);
+    if (this.recentArtists.length > MAX_RECENT_ARTISTS) {
+      this.recentArtists.shift();
+    }
+  }
+
+  private scheduleAutoplayForTrack(seedTrack: CompactTrack): void {
+    this.clearAutoplayTimer();
+    if (!this.canTriggerAutoplay() || this.trackPaused) {
+      return;
+    }
+
+    if (this.currentTrack?.id !== seedTrack.id) {
+      void this.maybeFillAutoplay(seedTrack);
+      return;
+    }
+
+    const delayMs =
+      seedTrack.durationMs <= 0
+        ? 0
+        : Math.max(
+            0,
+            seedTrack.durationMs - this.getCurrentTrackElapsedMs() - AUTOPLAY_LEAD_TIME_MS,
+          );
+
+    if (delayMs === 0) {
+      void this.maybeFillAutoplay(seedTrack);
+      return;
+    }
+
+    this.autoplayTimer = setTimeout(() => {
+      this.autoplayTimer = undefined;
+      if (this.currentTrack?.id === seedTrack.id && this.canTriggerAutoplay()) {
+        void this.maybeFillAutoplay(seedTrack);
+      }
+    }, delayMs);
   }
 
   private recordHistory(track: CompactTrack): void {
@@ -231,9 +305,10 @@ export class GuildSession {
     this.autoplayAbortController = controller;
 
     const task = this.autoplayFetcher(seedTrack, {
-      limit: 5,
+      limit: 1,
       excludeIds: new Set(this.historyIds),
       excludeKeys: new Set(this.historyKeys),
+      excludeArtists: new Set(this.recentArtists),
       blacklist: this.blacklist,
       signal: controller.signal,
     })
@@ -297,8 +372,10 @@ export class GuildSession {
       return 0;
     }
 
-    // Cancela busca de autoplay em andamento caso uma adição manual chegue na fila.
-    if (tracks.some((t) => t.requestedBy !== 'Autoplay')) {
+    const isManualBatch = tracks.some((t) => t.requestedBy !== 'Autoplay');
+    // Cancela agendamento/busca de autoplay caso uma adição manual chegue na fila.
+    if (isManualBatch) {
+      this.clearAutoplayTimer();
       this.autoplayAbortController?.abort();
     }
 
@@ -306,7 +383,9 @@ export class GuildSession {
       this.recordHistory(track);
     }
 
-    const added = this.queue.enqueueBatch(tracks);
+    const added = isManualBatch
+      ? this.queue.enqueueBatchBeforeAutoplay(tracks)
+      : this.queue.enqueueBatch(tracks);
 
     if (!this.currentTrack && !this.transitioning) {
       await this.advanceToNextTrack();
@@ -348,7 +427,7 @@ export class GuildSession {
             if (this.destroyed || controller.signal.aborted || this.queue.remainingCapacity <= 0) {
               break;
             }
-            const inserted = this.queue.enqueueBatch(batch);
+            const inserted = this.queue.enqueueBatchBeforeAutoplay(batch);
             if (inserted > 0) {
               if (!this.currentTrack && !this.transitioning) {
                 // Inicia o próximo lote caso o lote inicial tenha falhado e deixado a sessão ociosa.
@@ -369,7 +448,7 @@ export class GuildSession {
         } finally {
           this.ingestingPlaylistCount = Math.max(0, this.ingestingPlaylistCount - 1);
           if (this.currentTrack && this.canTriggerAutoplay()) {
-            void this.maybeFillAutoplay(this.currentTrack);
+            this.scheduleAutoplayForTrack(this.currentTrack);
           }
         }
       })();
@@ -396,6 +475,7 @@ export class GuildSession {
 
     try {
       while (!this.destroyed) {
+        this.clearAutoplayTimer();
         this.trackAbortController?.abort();
 
         let nextTrack: CompactTrack | undefined;
@@ -446,17 +526,21 @@ export class GuildSession {
             this.player.play(resource);
           }
 
-          // Reinicia o contador de falhas consecutivas ao obter sucesso.
+          // Reinicia o contador de falhas consecutivas e marca início da reprodução para o timer do Autoplay.
           consecutiveFailures = 0;
+          this.trackElapsedBeforePauseMs = 0;
+          this.trackResumedAtMs = Date.now();
+          this.trackPaused = false;
           this.lastPlayedTrack = nextTrack;
           this.recordHistory(nextTrack);
+          this.recordRecentArtist(nextTrack);
 
           // Com a faixa N já tocando na RAM, dispara em background o pré-carregamento da faixa N+1.
           this.triggerNextTrackPrefetch();
 
-          // Quando a fila esvazia na faixa atual (música única ou última faixa da playlist), abastece o Autoplay.
+          // Quando a fila está vazia na faixa atual, agenda o Autoplay para faltando 20s para o término.
           if (this.canTriggerAutoplay()) {
-            void this.maybeFillAutoplay(nextTrack);
+            this.scheduleAutoplayForTrack(nextTrack);
           }
 
           // Notifica no chat a música que começou a tocar no momento
@@ -534,18 +618,34 @@ export class GuildSession {
     return this.skip();
   }
 
-  // Pausa a reprodução atual.
+  // Pausa a reprodução atual e congela o agendamento do Autoplay.
   public pause(): boolean {
-    return this.player.pause(true);
+    const paused = this.player.pause(true);
+    if ((paused || this.customPlayResource !== undefined) && !this.trackPaused) {
+      this.trackElapsedBeforePauseMs = this.getCurrentTrackElapsedMs();
+      this.trackResumedAtMs = undefined;
+      this.trackPaused = true;
+      this.clearAutoplayTimer();
+    }
+    return paused;
   }
 
-  // Retoma a reprodução pausada.
+  // Retoma a reprodução pausada e reagenda o Autoplay com o tempo restante.
   public resume(): boolean {
-    return this.player.unpause();
+    const resumed = this.player.unpause();
+    if ((resumed || this.customPlayResource !== undefined) && this.trackPaused) {
+      this.trackPaused = false;
+      this.trackResumedAtMs = Date.now();
+      if (this.currentTrack && this.canTriggerAutoplay()) {
+        this.scheduleAutoplayForTrack(this.currentTrack);
+      }
+    }
+    return resumed;
   }
 
   // Limpa a fila e cancela ingestões de playlists em andamento sem parar a faixa atual.
   public clearQueue(): void {
+    this.clearAutoplayTimer();
     this.ingestAbortController?.abort();
     this.autoplayAbortController?.abort();
     this.queue.clear();
@@ -559,6 +659,7 @@ export class GuildSession {
   // Para a reprodução, limpa a fila/RAM e desconecta do canal de voz (quando solicitado via /stop ou canal vazio).
   public stopAndDisconnect(): void {
     this.destroyed = true;
+    this.clearAutoplayTimer();
     this.ingestAbortController?.abort();
     this.autoplayAbortController?.abort();
     this.trackAbortController?.abort();

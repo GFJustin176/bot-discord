@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { CompactTrack } from '../../src/queue/track.js';
 import {
   buildTrackDedupeKey,
+  extractPrimaryArtistKey,
   extractVideoIdFromTrack,
   fetchAutoplayRecommendations,
 } from '../../src/resolvers/autoplay-resolver.js';
@@ -234,5 +235,86 @@ describe('autoplay-resolver (YouTube Radio Mix & Deduplicação)', () => {
     expect(resolveOnlySlowedSpy.mock.calls[0]?.[0]).toBe('Artist B - Track One');
     expect(onlySlowedResults[0]?.title).toBe('Track One');
     expect(onlySlowedResults[1]?.title).toBe('Track Two (Ultra Slowed + Reverb)');
+  });
+
+  it('unifica chaves de deduplicação entre canais de gravadora/letra e Topic (ignorando ft. e acentos)', () => {
+    expect(
+      buildTrackDedupeKey({ title: 'Matuê - A Morte do Autotune 💔', artist: '30PRAUM' }),
+    ).toBe(buildTrackDedupeKey({ title: 'A Morte do Autotune', artist: 'Matuê - Topic' }));
+
+    expect(
+      buildTrackDedupeKey({ title: 'Matuê - Gorilla Roxo (Lyrics/Letra)', artist: 'Xeulitzy' }),
+    ).toBe(buildTrackDedupeKey({ title: 'Matuê - Gorilla Roxo', artist: '30PRAUM' }));
+
+    expect(
+      buildTrackDedupeKey({
+        title: 'Matuê - Imagina esse Cenário ft. Veigh',
+        artist: '30PRAUM',
+      }),
+    ).toBe(buildTrackDedupeKey({ title: 'Imagina esse Cenario', artist: 'Matuê - Topic' }));
+
+    expect(buildTrackDedupeKey({ title: 'Matuê - 1993', artist: '30PRAUM' })).toBe(
+      buildTrackDedupeKey({ title: '1993', artist: 'Matuê - Topic' }),
+    );
+
+    expect(
+      extractPrimaryArtistKey({ title: 'Matuê, Teto & WIU - VAMPiro', artist: '30PRAUM' }),
+    ).toBe('matue');
+    expect(
+      extractPrimaryArtistKey({
+        title: 'Juice WRLD - Lucid Dreams (Official Music Video)',
+        artist: 'Lyrical Lemonade',
+      }),
+    ).toBe('juice wrld');
+  });
+
+  it('prioriza artistas distintos da semente e da janela recente, usando mesmo artista apenas como fallback', async () => {
+    const seed = makeYoutubeTrack('seed_matue', 'Matuê - Kenny G', '30PRAUM');
+    const ndjsonLines = [
+      JSON.stringify({ id: 'm1', title: 'Matuê - 777-666', artist: '30PRAUM', duration: 180 }),
+      JSON.stringify({
+        id: 'm2',
+        title: 'Matuê, Teto & WIU - VAMPiro',
+        artist: '30PRAUM',
+        duration: 190,
+      }),
+      JSON.stringify({ id: 't1', title: 'Teto - Paypal', artist: '30PRAUM', duration: 160 }),
+      JSON.stringify({
+        id: 'w1',
+        title: 'WIU - Coração de Gelo',
+        artist: '30PRAUM',
+        duration: 170,
+      }),
+      JSON.stringify({ id: 'v1', title: 'VEIGH - Novo Balanço', artist: 'VEIGH', duration: 175 }),
+    ];
+
+    async function* fakeMix(): AsyncGenerator<string, void, undefined> {
+      for (const line of ndjsonLines) {
+        yield line;
+      }
+    }
+
+    // Com Matuê (semente) e Teto (recente) excluídos, escolhe WIU e VEIGH sem repetir artista.
+    const diversified = await fetchAutoplayRecommendations(seed, {
+      limit: 2,
+      excludeArtists: new Set(['teto']),
+      mixLineStreamFactory: () => fakeMix(),
+    });
+    expect(diversified.map((t) => t.id)).toEqual(['yt_w1', 'yt_v1']);
+
+    // Quando o Mix contém apenas faixas do mesmo artista, recorre ao fallback em vez de retornar vazio.
+    async function* singleArtistMix(): AsyncGenerator<string, void, undefined> {
+      yield JSON.stringify({
+        id: 'm1',
+        title: 'Matuê - 777-666',
+        artist: '30PRAUM',
+        duration: 180,
+      });
+    }
+    const fallback = await fetchAutoplayRecommendations(seed, {
+      limit: 1,
+      mixLineStreamFactory: () => singleArtistMix(),
+    });
+    expect(fallback.map((t) => t.id)).toEqual(['yt_m1']);
   });
 });

@@ -98,6 +98,14 @@ A lista detalhada de tarefas com critérios de aceitação, comandos de verifica
 - [x] Testes unitários validando cada uma das 4 categorias (`slowed`, `slowed_intensificado`, `speed_up`, `speed_up_intensificado`), substituição pela versão normal apenas no Autoplay, persistência por servidor e rejeição de termos arbitrários
 - [x] Build TypeScript e linter limpos (`npm run build && npm test -- --run`)
 
+### Phase 7: Deduplicação Canônica, Diversidade de Artistas e Gatilho de 20s Finais no Autoplay
+- [x] Task 13: Deduplicação Canônica (`Artista - Título` / `ft.` / `NFD`) e Rotação de Artistas (`--no-cookies`, `--playlist-end 40`, `excludeArtists`) em `autoplay-resolver.ts`
+- [x] Task 14: Agendamento do Autoplay Faltando 20s (`AUTOPLAY_LEAD_TIME_MS = 20_000`, `limit: 1`, suporte a `pause`/`resume`/cancelamento em `/play`) na `GuildSession`
+
+### Checkpoint: Autoplay Quality & 20s Trigger Complete
+- [x] Testes unitários cobrindo deduplicação entre canal de clipe/letra vs Topic, rotação de artistas distintos e disparo do Autoplay apenas a 20s do término (preservando fila livre para `/play` do usuário)
+- [x] Build TypeScript, suíte completa de testes e atualização na VM concluídos (`npm run build && npm test -- --run`)
+
 ## Risks and Mitigations
 
 | Risk | Impact | Mitigation |

@@ -13,6 +13,7 @@ export interface AutoplayOptions {
   readonly limit?: number;
   readonly excludeIds?: ReadonlySet<string>;
   readonly excludeKeys?: ReadonlySet<string>;
+  readonly excludeArtists?: ReadonlySet<string>;
   readonly blacklist?: readonly AutoplayBlacklistCategory[];
   readonly signal?: AbortSignal;
   readonly resolveSeedTrack?: typeof resolveSingleYoutubeTrack;
@@ -22,7 +23,7 @@ export interface AutoplayOptions {
   ) => AsyncGenerator<string, void, undefined>;
 }
 
-const DEFAULT_MIX_FETCH_END = 15;
+const DEFAULT_MIX_FETCH_END = 40;
 const DEFAULT_RECOMMENDATIONS_LIMIT = 5;
 
 /**
@@ -51,47 +52,95 @@ export function extractVideoIdFromTrack(track: CompactTrack): string | undefined
   return shortMatch?.[1];
 }
 
+function normalizeKeyText(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanSongPart(raw: string): string {
+  return normalizeKeyText(
+    raw
+      .replace(/^\s*\d+\.\s+/, '')
+      .replace(/\s*\|.*$/, '')
+      .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+      .replace(/\b(?:feat\.?|ft\.?|featuring|prod\.?|with)\b.*$/i, ' '),
+  );
+}
+
+function cleanChannelArtist(raw: string): string {
+  return normalizeKeyText(
+    raw
+      .replace(/\s*-\s*topic$/i, '')
+      .replace(/vevo$/i, '')
+      .replace(/\b(?:official|music|records|tv)\b/gi, ' '),
+  );
+}
+
+function splitArtistAndTitle(track: Pick<CompactTrack, 'title' | 'artist'>): {
+  readonly rawArtist: string;
+  readonly artist: string;
+  readonly title: string;
+} {
+  const rawTitle = track.title.replace(/^\s*\d+\.\s+/, '').trim();
+  const dashMatch = /^(.+?)\s+[-–—]\s+(.+)$/.exec(rawTitle);
+
+  if (dashMatch?.[1] && dashMatch[2]) {
+    const left = cleanSongPart(dashMatch[1]);
+    const right = cleanSongPart(dashMatch[2]);
+    if (left && right) {
+      return { rawArtist: dashMatch[1], artist: left, title: right };
+    }
+  }
+
+  return {
+    rawArtist: track.artist.replace(/\s*-\s*topic$/i, ''),
+    artist: cleanChannelArtist(track.artist),
+    title: cleanSongPart(rawTitle),
+  };
+}
+
+/**
+ * Extrai o artista principal normalizado da faixa (priorizando o prefixo "Artista - Música"
+ * para ignorar canais de gravadora, letra ou clipe como 30PRAUM e Lyrical Lemonade).
+ */
+export function extractPrimaryArtistKey(track: Pick<CompactTrack, 'title' | 'artist'>): string {
+  const { rawArtist, artist } = splitArtistAndTitle(track);
+  const firstSegment = rawArtist.split(/[,&/]|(?:\s+(?:e|x|vs\.?|and|feat\.?|ft\.?)\s+)/i)[0];
+  return (firstSegment ? cleanChannelArtist(firstSegment) : '') || artist;
+}
+
 /**
  * Normaliza título e artista para evitar recomendar versões duplicadas da mesma música
- * (ex.: Official Video vs Official Audio vs Lyrics).
+ * entre canais de gravadora/letra/clipe e áudios oficiais Topic.
  */
 export function buildTrackDedupeKey(track: Pick<CompactTrack, 'title' | 'artist'>): string {
-  const cleanTitle = track.title
-    .toLowerCase()
-    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  const cleanArtist = track.artist
-    .toLowerCase()
-    .replace(/-\s*topic$/i, '')
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  // Evita duplicar o nome do artista quando o título do YouTube já segue "Artista - Música".
-  if (cleanArtist && !cleanTitle.includes(cleanArtist)) {
-    return `${cleanArtist} ${cleanTitle}`.trim();
+  const { artist, title } = splitArtistAndTitle(track);
+  if (artist && title && !title.includes(artist)) {
+    return `${artist} ${title}`.trim();
   }
-  return cleanTitle;
+  return title || artist;
 }
 
 function defaultMixLineStream(
   mixUrl: string,
   signal?: AbortSignal,
 ): AsyncGenerator<string, void, undefined> {
-  const { ytdlpPath, ytdlpCookieArgs } = getEnvConfig();
+  const { ytdlpPath } = getEnvConfig();
   return streamProcessLines(
     ytdlpPath,
     [
+      '--no-cookies',
       '--flat-playlist',
       '--dump-json',
       '--no-warnings',
       '--ignore-errors',
       '--playlist-end',
       String(DEFAULT_MIX_FETCH_END),
-      ...ytdlpCookieArgs,
       mixUrl,
     ],
     { signal },
@@ -144,7 +193,14 @@ export async function fetchAutoplayRecommendations(
   }
 
   const recommendations: CompactTrack[] = [];
+  const fallbackCandidates: CompactTrack[] = [];
   const activeBlacklist = new Set(options.blacklist ?? []);
+  const avoidArtists = new Set<string>(options.excludeArtists);
+  const seedArtist = extractPrimaryArtistKey(seedTrack);
+  if (seedArtist) {
+    avoidArtists.add(seedArtist);
+  }
+
   const isCandidateSeen = (track: CompactTrack): boolean => {
     const vid = extractVideoIdFromTrack(track);
     const key = buildTrackDedupeKey(track);
@@ -153,6 +209,19 @@ export async function fetchAutoplayRecommendations(
       Boolean(vid && (seenIds.has(`yt_${vid}`) || seenIds.has(`ytm_${vid}`))) ||
       (key.length > 0 && seenKeys.has(key))
     );
+  };
+
+  const markCandidateSeen = (track: CompactTrack): void => {
+    const vid = extractVideoIdFromTrack(track);
+    const key = buildTrackDedupeKey(track);
+    seenIds.add(track.id);
+    if (vid) {
+      seenIds.add(`yt_${vid}`);
+      seenIds.add(`ytm_${vid}`);
+    }
+    if (key.length > 0) {
+      seenKeys.add(key);
+    }
   };
 
   const stream = createMixStream(
@@ -168,6 +237,15 @@ export async function fetchAutoplayRecommendations(
 
       const candidate = parseYtDlpJsonLine(line, targetSource, 'Autoplay');
       if (!candidate || isCandidateSeen(candidate)) {
+        continue;
+      }
+
+      const candidateArtist = extractPrimaryArtistKey(candidate);
+      if (
+        candidateArtist &&
+        avoidArtists.has(candidateArtist) &&
+        fallbackCandidates.length >= limit
+      ) {
         continue;
       }
 
@@ -207,17 +285,19 @@ export async function fetchAutoplayRecommendations(
         }
       }
 
-      const finalVideoId = extractVideoIdFromTrack(finalCandidate);
-      const finalKey = buildTrackDedupeKey(finalCandidate);
-      seenIds.add(finalCandidate.id);
-      if (finalVideoId) {
-        seenIds.add(`yt_${finalVideoId}`);
-        seenIds.add(`ytm_${finalVideoId}`);
-      }
-      if (finalKey.length > 0) {
-        seenKeys.add(finalKey);
+      markCandidateSeen(finalCandidate);
+      const finalArtist = extractPrimaryArtistKey(finalCandidate);
+
+      if (finalArtist && avoidArtists.has(finalArtist)) {
+        if (fallbackCandidates.length < limit) {
+          fallbackCandidates.push(finalCandidate);
+        }
+        continue;
       }
 
+      if (finalArtist) {
+        avoidArtists.add(finalArtist);
+      }
       recommendations.push(finalCandidate);
       if (recommendations.length >= limit) {
         controller.abort();
@@ -227,6 +307,13 @@ export async function fetchAutoplayRecommendations(
   } finally {
     controller.abort();
     options.signal?.removeEventListener('abort', onExternalAbort);
+  }
+
+  for (const fallback of fallbackCandidates) {
+    if (recommendations.length >= limit) {
+      break;
+    }
+    recommendations.push(fallback);
   }
 
   return recommendations;

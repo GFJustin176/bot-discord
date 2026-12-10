@@ -86,34 +86,91 @@ describe('GuildSession (Orquestração de Fila, Pré-Buffer N/N+1 e Permanência
     expect(cache.getCachedTrackIds('guild_idle')).toEqual([]);
   });
 
-  it('aciona autoplay imediatamente ao tocar música avulsa e pré-carrega a recomendada na RAM', async () => {
-    const webmBytes = Buffer.from([0x1a, 0x45, 0xdf, 0xa3]);
-    const loadedIds: string[] = [];
-    const cache = new PrebufferCache(25 * 1024 * 1024, async (track) => {
-      loadedIds.push(track.id);
-      return { mode: 'ram', buffer: webmBytes };
-    });
+  it('aguarda faltarem 20s para o fim da faixa avulsa antes de acionar autoplay (1 faixa) e permite /play manual antes ou depois', async () => {
+    vi.useFakeTimers();
+    try {
+      const webmBytes = Buffer.from([0x1a, 0x45, 0xdf, 0xa3]);
+      const loadedIds: string[] = [];
+      const cache = new PrebufferCache(25 * 1024 * 1024, async (track) => {
+        loadedIds.push(track.id);
+        return { mode: 'ram', buffer: webmBytes };
+      });
 
-    const recommended = makeTrack('rec_1');
-    const autoplaySpy = vi.fn(async () => [recommended]);
-    const session = new GuildSession(
-      'guild_ap_single',
-      25_000,
-      cache,
-      vi.fn(),
-      autoplaySpy,
-      createMemoryAutoplayStore(),
-    );
-    session.setAutoplay(true);
+      const recommended: CompactTrack = { ...makeTrack('rec_1'), requestedBy: 'Autoplay' };
+      const autoplaySpy = vi.fn(async () => [recommended]);
+      const session = new GuildSession(
+        'guild_ap_single',
+        25_000,
+        cache,
+        vi.fn(),
+        autoplaySpy,
+        createMemoryAutoplayStore(),
+      );
+      session.setAutoplay(true);
 
-    await session.enqueueAndPlay([makeTrack('single_1')]);
-    await new Promise((r) => setTimeout(r, 30));
+      // Faixa de 60s: autoplay não dispara imediatamente ao iniciar.
+      await session.enqueueAndPlay([
+        { ...makeTrack('single_1'), durationMs: 60_000, artist: 'Matuê' },
+      ]);
+      await vi.advanceTimersByTimeAsync(39_000);
+      expect(autoplaySpy).not.toHaveBeenCalled();
+      expect(session.queue.size).toBe(0);
 
-    expect(autoplaySpy).toHaveBeenCalledTimes(1);
-    expect(autoplaySpy.mock.calls[0]?.[0].id).toBe('single_1');
-    expect(session.queue.size).toBe(1);
-    expect(session.queue.peek(0)?.id).toBe('rec_1');
-    expect(loadedIds).toContain('rec_1');
+      // Ao pausar por 30s, o timer permanece congelado e não dispara.
+      session.pause();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(autoplaySpy).not.toHaveBeenCalled();
+
+      // Ao retomar, faltam 21s; após 1s (faltando 20s para acabar) o autoplay adiciona 1 faixa e pré-carrega.
+      session.resume();
+      await vi.advanceTimersByTimeAsync(1_100);
+
+      expect(autoplaySpy).toHaveBeenCalledTimes(1);
+      expect(autoplaySpy.mock.calls[0]?.[0].id).toBe('single_1');
+      expect(autoplaySpy.mock.calls[0]?.[1]?.limit).toBe(1);
+      expect(autoplaySpy.mock.calls[0]?.[1]?.excludeArtists?.has('matue')).toBe(true);
+      expect(session.queue.size).toBe(1);
+      expect(session.queue.peek(0)?.id).toBe('rec_1');
+      expect(loadedIds).toContain('rec_1');
+
+      // Se o usuário adicionar uma faixa manual mesmo nos 20s finais, ela entra na frente da faixa do Autoplay.
+      await session.enqueueAndPlay([{ ...makeTrack('user_late'), requestedBy: 'user_1' }]);
+      expect(session.queue.getPage(1, 10).items.map((t) => t.id)).toEqual(['user_late', 'rec_1']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancela agendamento de autoplay quando usuário adiciona música antes dos 20s finais', async () => {
+    vi.useFakeTimers();
+    try {
+      const webmBytes = Buffer.from([0x1a, 0x45, 0xdf, 0xa3]);
+      const cache = new PrebufferCache(25 * 1024 * 1024, async () => ({
+        mode: 'ram',
+        buffer: webmBytes,
+      }));
+      const autoplaySpy = vi.fn(async () => [{ ...makeTrack('ap_1'), requestedBy: 'Autoplay' }]);
+      const session = new GuildSession(
+        'guild_ap_cancel',
+        25_000,
+        cache,
+        vi.fn(),
+        autoplaySpy,
+        createMemoryAutoplayStore(),
+      );
+      session.setAutoplay(true);
+
+      await session.enqueueAndPlay([{ ...makeTrack('s1'), durationMs: 60_000 }]);
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      await session.enqueueAndPlay([{ ...makeTrack('s2'), durationMs: 60_000, requestedBy: 'u1' }]);
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(autoplaySpy).not.toHaveBeenCalled();
+      expect(session.queue.peek(0)?.id).toBe('s2');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('aguarda o fim da playlist e usa a última faixa tocada como semente do autoplay', async () => {
@@ -123,7 +180,9 @@ describe('GuildSession (Orquestração de Fila, Pré-Buffer N/N+1 e Permanência
       buffer: webmBytes,
     }));
 
-    const autoplaySpy = vi.fn(async (seed: CompactTrack) => [makeTrack(`after_${seed.id}`)]);
+    const autoplaySpy = vi.fn(async (seed: CompactTrack) => [
+      { ...makeTrack(`after_${seed.id}`), requestedBy: 'Autoplay' },
+    ]);
     const session = new GuildSession(
       'guild_ap_playlist',
       25_000,
@@ -134,13 +193,16 @@ describe('GuildSession (Orquestração de Fila, Pré-Buffer N/N+1 e Permanência
     );
     session.setAutoplay(true);
 
-    await session.enqueueAndPlay([makeTrack('pl_1'), makeTrack('pl_2')]);
+    await session.enqueueAndPlay([
+      { ...makeTrack('pl_1'), durationMs: 15_000 },
+      { ...makeTrack('pl_2'), durationMs: 15_000 },
+    ]);
     await new Promise((r) => setTimeout(r, 20));
 
     // Ainda há faixa da playlist na fila (pl_2); autoplay não deve disparar antecipadamente.
     expect(autoplaySpy).not.toHaveBeenCalled();
 
-    // Avança para a última música da playlist (pl_2). Agora a fila fica vazia.
+    // Avança para a última música da playlist (pl_2, <= 20s). Agora a fila fica vazia e dispara imediatamente.
     await session.advanceToNextTrack();
     await new Promise((r) => setTimeout(r, 30));
 
@@ -157,7 +219,7 @@ describe('GuildSession (Orquestração de Fila, Pré-Buffer N/N+1 e Permanência
       buffer: webmBytes,
     }));
 
-    const autoplaySpy = vi.fn(async () => [makeTrack('rec_loop')]);
+    const autoplaySpy = vi.fn(async () => [{ ...makeTrack('rec_loop'), requestedBy: 'Autoplay' }]);
     const session = new GuildSession(
       'guild_ap_loop',
       25_000,
@@ -169,7 +231,7 @@ describe('GuildSession (Orquestração de Fila, Pré-Buffer N/N+1 e Permanência
     session.queue.setLoopMode('track');
     session.setAutoplay(true);
 
-    await session.enqueueAndPlay([makeTrack('base')]);
+    await session.enqueueAndPlay([{ ...makeTrack('base'), durationMs: 15_000 }]);
     await new Promise((r) => setTimeout(r, 20));
     expect(autoplaySpy).not.toHaveBeenCalled();
 
@@ -355,10 +417,11 @@ describe('GuildSession (Orquestração de Fila, Pré-Buffer N/N+1 e Permanência
       session1.updateBlacklist('add', 'speed_up_intensificado');
       session1.setAutoplay(true);
 
-      // Faixa manual com "(Slowed)" entra normalmente sem bloqueio.
+      // Faixa manual com "(Slowed)" (<= 20s para disparar autoplay imediatamente) entra normalmente sem bloqueio.
       const manualSlowed: CompactTrack = {
         ...makeTrack('manual_slowed'),
         title: 'HYPNOTIC (Slowed)',
+        durationMs: 15_000,
       };
       await session1.enqueueAndPlay([manualSlowed]);
       await new Promise((r) => setTimeout(r, 30));

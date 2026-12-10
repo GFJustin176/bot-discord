@@ -345,3 +345,50 @@
 - `tests/unit/command-parser.test.ts`
 
 **Estimated scope:** Medium: 4-5 files
+
+---
+
+## Task 13: Deduplicação Canônica e Diversificação de Artistas no `autoplay-resolver.ts`
+
+**Description:** Corrige a repetição de músicas entre uploads de canais distintos (gravadora/letra/clipe vs `- Topic`) em `buildTrackDedupeKey` e elimina o viés de repetição do mesmo artista no Autoplay ampliando a janela do Mix (`--no-cookies --playlist-end 40`), extraindo o artista principal real (`extractPrimaryArtistKey`) e filtrando artistas recém-reproduzidos (`excludeArtists`) com fallback seguro caso o Mix não contenha outros artistas.
+
+**Acceptance criteria:**
+- [x] `buildTrackDedupeKey` gera chaves idênticas para `"30PRAUM — Matuê - Imagina esse Cenário ft. Veigh"`, `"Xeulitzy — Matuê - Gorilla Roxo (Lyrics/Letra)"` e `"Matuê - Topic — Imagina esse Cenário"` / `"Matuê - Topic — Gorilla Roxo"`.
+- [x] `defaultMixLineStream` utiliza `--no-cookies` e `--playlist-end 40`.
+- [x] `fetchAutoplayRecommendations` evita o artista da `seedTrack` e artistas presentes em `excludeArtists` (e limita a 1 faixa por artista quando `limit > 1`), recorrendo a candidatos do mesmo artista somente como fallback se não houver artistas distintos suficientes no Mix.
+
+**Verification:**
+- [x] Tests pass: `npx vitest run tests/unit/autoplay-resolver.test.ts`
+- [x] Build succeeds: `npm run build`
+
+**Dependencies:** Task 9, Task 11
+
+**Files likely touched:**
+- `src/resolvers/autoplay-resolver.ts`
+- `tests/unit/autoplay-resolver.test.ts`
+
+**Estimated scope:** Small: 2 files
+
+---
+
+## Task 14: Gatilho de Autoplay Faltando 20 Segundos e Fila Livre na `GuildSession`
+
+**Description:** Substitui o preenchimento imediato de 5 faixas no início da reprodução por um agendamento que dispara **faltando 20 segundos para o término da faixa atual** (`AUTOPLAY_LEAD_TIME_MS = 20_000`) inserindo **1 faixa por vez** (`limit: 1`) e mantendo a janela dos últimos 3 artistas tocados (`recentArtists`) para rotação contínua de artistas. Garante que músicas adicionadas manualmente pelo usuário antes dos 20s finais encontrem a fila livre e toquem em seguida sem necessidade de `/skipto`.
+
+**Acceptance criteria:**
+- [x] Ao iniciar uma faixa com `durationMs > 20_000` e fila vazia, `GuildSession` não enfileira faixas do Autoplay imediatamente; dispara `maybeFillAutoplay` apenas quando faltarem `20s` para o término (ou imediatamente se `durationMs <= 20_000` / `durationMs === 0`).
+- [x] Adicionar uma música via `enqueueAndPlay` / `ingestTrackStream` antes dos 20s finais cancela o timer pendente do Autoplay e posiciona a faixa do usuário como próxima da fila (e mesmo nos 20s finais, faixas manuais entram antes de recomendações pendentes do Autoplay).
+- [x] `pause()` suspende o timer do Autoplay acumulando o tempo já reproduzido e `resume()` reagenda para os `20s` finais restantes; `skip()` antes dos `20s` finais com fila vazia busca 1 recomendação sob demanda sem encerrar a reprodução.
+- [x] `GuildSession` repassa `excludeArtists` (últimos 3 artistas reproduzidos) e `limit: 1` ao `autoplayFetcher`.
+
+**Verification:**
+- [x] Tests pass: `npx vitest run tests/unit/guild-session.test.ts`
+- [x] Full suite & build pass: `npm run build && npm test -- --run`
+
+**Dependencies:** Task 10, Task 13
+
+**Files likely touched:**
+- `src/queue/guild-session.ts`
+- `tests/unit/guild-session.test.ts`
+
+**Estimated scope:** Small: 2 files

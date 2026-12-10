@@ -175,24 +175,27 @@ export class TrackQueue {
 - **Estado Persistente por Servidor (`GuildSession`):**
   - `autoplay: boolean` inicia como `false` apenas na primeira vez em que o bot entra no servidor.
   - Uma vez alterado via `/autoplay [enable|disable]` ou `!autoplay [enable|disable]`, o estado permanece **persistente para aquele servidor (`guildId`)** entre desconexões de voz (`/stop`, canal vazio) e reinicializações do processo (salvo em arquivo JSON local de preferências por guilda), só mudando quando o comando for executado novamente.
-  - Ao ativar (`enable`) enquanto uma música já está tocando como faixa única (com fila vazia e sem ingestão de playlist em andamento), a sessão dispara imediatamente em background o preenchimento inicial de recomendações para que a faixa $N+1$ já entre no pré-buffer em RAM.
-  - Exibido também nos comandos `/queue` (`!queue`) e `/np` (`!np`) para visibilidade do estado atual (`Autoplay: on | off`).
+  - Ao ativar (`enable`) enquanto uma música já está tocando como faixa única (com fila vazia e sem ingestão de playlist em andamento), a sessão agenda o preenchimento do Autoplay para os **20 segundos finais** da faixa atual (ou dispara imediatamente caso faltem `<= 20s` ou a duração seja desconhecida) para que a faixa $N+1$ entre no pré-buffer em RAM sem ocupar a fila antecipadamente.
+  - Exibido também nos comandos `/queue` (`!queue`), `/np` (`!np`) e `/config` (`!status`) para visibilidade do estado atual (`Autoplay: on | off`).
 
 ### 2. Motor de Recomendação por Gênero/Estilo (`autoplay-resolver.ts`)
 - **Fonte Algorítmica (`YouTube / YouTube Music Radio Mix — RD<videoId>`):**
-  - Utiliza o gerador nativo de Mix/Rádio do YouTube (`https://www.youtube.com/watch?v=<videoId>&list=RD<videoId>`) extraído via `yt-dlp --flat-playlist --dump-json --no-warnings --playlist-end 15`.
+  - Utiliza o gerador nativo de Mix/Rádio do YouTube (`https://www.youtube.com/watch?v=<videoId>&list=RD<videoId>`) extraído via `yt-dlp --no-cookies --flat-playlist --dump-json --no-warnings --playlist-end 40` (sem cookies para evitar viés de histórico da conta e com janela de 40 itens para alcançar os artistas variados do mesmo gênero além das primeiras posições concentradas no artista-semente).
   - **Faixa-semente do YouTube ou YouTube Music (`yt_<videoId>` / `ytm_<videoId>`):** Extrai o `videoId` diretamente do ID/URL da faixa-semente.
   - **Faixa-semente do Spotify (`sp_<spotifyId>`):** Resolve primeiro o `videoId` correspondente no YouTube Music/YouTube via `resolveSingleYoutubeTrack(seedTrack.locator, 'ytmusic')` e, em seguida, extrai o Mix `RD<videoId>` daquele vídeo.
-- **Deduplicação e Histórico da Sessão (`playedHistory`):**
-  - A `GuildSession` armazena um histórico circular (até `500` itens) contendo os IDs de vídeo (`videoId`) e chaves normalizadas (`artista + título` em minúsculas sem sufixos como `Official Video`) de todas as faixas já reproduzidas ou enfileiradas na sessão.
-  - Ao consultar o Mix `RD<videoId>`, o resolvedor descarta a própria faixa-semente e quaisquer faixas já presentes no histórico ou na fila atual, selecionando até **5 faixas inéditas** por lote (`requestedBy: 'Autoplay'`).
+- **Deduplicação Canônica e Diversidade de Artistas (`playedHistory` & `recentArtists`):**
+  - A `GuildSession` armazena um histórico circular (até `500` itens) contendo os IDs de vídeo (`videoId`) e chaves canônicas normalizadas (`artistaReal + títuloLimpo` com normalização `NFD` sem acentos, sem numeração inicial, sem sufixos `ft./feat./prod.` dentro ou fora de parênteses e extraindo o artista real do padrão `"Artista - Música"` do título para ignorar nomes de canais de clipe/letra/gravadora como `30PRAUM`, `Lyrical Lemonade` ou `VEVO`).
+  - **Rotação de Artistas:** Extrai o artista principal efetivo de cada candidato e evita repetir o artista da `seedTrack` e os últimos artistas reproduzidos recentemente (`excludeArtists`, janela dos últimos 3 artistas), limitando também a no máximo 1 faixa por artista por busca (recorrendo ao mesmo artista apenas como fallback caso toda a janela de 40 itens do Mix não possua outro artista inédito).
 
-### 3. Gatilhos de Acionamento (Música Sozinha vs. Playlist)
-1. **Quando o usuário adiciona uma música sozinha (`queue.size === 0` e `!isIngestingPlaylist`):**
-   - Assim que a faixa única entra em reprodução (ou imediatamente ao executar `autoplay enable`), o `GuildSession` aciona em segundo plano o reabastecimento de Autoplay baseado nessa música, enfileira as faixas recomendadas do mesmo estilo/gênero e dispara o `triggerNextTrackPrefetch()` para pré-carregar a próxima música ($N+1$) em RAM sem interrupção.
+### 3. Gatilhos de Acionamento aos 20 Segundos Finais (Música Sozinha vs. Playlist)
+1. **Agendamento Faltando 20 Segundos (`AUTOPLAY_LEAD_TIME_MS = 20_000`, 1 faixa por vez):**
+   - Quando a faixa atual (música única, última faixa de uma playlist ou faixa do próprio Autoplay) está tocando com `queue.size === 0` e `!isIngestingPlaylist`, o `GuildSession` **não** enfileira recomendações no início da música: agenda um timer para **`duração - tempoDecorrido - 20s`** (disparando imediatamente apenas se restarem `<= 20s` ou `durationMs <= 0`).
+   - Ao atingir a janela de `20s` finais, o Autoplay busca **1 recomendação** (`limit: 1`), insere na fila e aciona `triggerNextTrackPrefetch()` para pré-carregar a próxima música ($N+1$) em RAM a tempo da transição sem cortes.
+   - Dessa forma, se o usuário adicionar uma música via `/play` enquanto ouve a faixa atual (antes dos 20s finais), a fila ainda está vazia, o timer do Autoplay é cancelado e a música do usuário entra diretamente na **1ª posição da fila** sem necessidade de `/skipto`. Mesmo caso o usuário use `/play` já nos 20s finais (quando a recomendação pendente do Autoplay já estiver na fila), faixas manuais são inseridas **antes** das recomendações pendentes do Autoplay.
+   - `pause()` pausa a contagem e cancela o timer ativo; `resume()` recalcula o tempo restante e reagenda o timer. Se o usuário executar `/skip` antes dos 20s finais com a fila vazia, `advanceToNextTrack` aciona o preenchimento sob demanda imediatamente.
 2. **Quando o usuário toca uma playlist e ela chega ao fim:**
    - Enquanto houver músicas da playlist na fila (`queue.size > 0`) ou ingestão de playlist em andamento (`isIngestingPlaylist === true`), o Autoplay não interfere na fila.
-   - Assim que a **última música da playlist** começa a tocar (ou ao terminar, deixando `queue.size === 0` e `!isIngestingPlaylist`), o Autoplay usa essa **última música tocada da playlist** como semente (`seedTrack`) para gerar e enfileirar as próximas músicas similares, renovando o ciclo automaticamente a cada vez que a fila voltar a esvaziar.
+   - Assim que a **última música da playlist** entra em reprodução (deixando `queue.size === 0` e `!isIngestingPlaylist`), o timer de `20s` antes do término é agendado usando essa **última música da playlist** como semente (`seedTrack`), renovando o ciclo faixa a faixa enquanto a fila permanecer vazia.
 3. **Interação com Loop e Stop/Clear:**
    - Se `loopMode !== 'off'` (`track` ou `queue`), o loop tem precedência sobre o Autoplay.
    - `/stop` (`!stop`) encerra a reprodução e desconecta; `/clear` (`!clear`) limpa a fila atual e cancela buscas de Autoplay em voo.

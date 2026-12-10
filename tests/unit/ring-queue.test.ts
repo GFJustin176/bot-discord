@@ -130,4 +130,18 @@ describe('TrackQueue (Capacidade de 25.000 Músicas e Complexidade O(1))', () =>
     expect(queue.promoteBestMatch('Música Que Não Existe')).toBeUndefined();
     expect(queue.getPage(1, 10).items.map((t) => t.id)).toEqual(['1', '2']);
   });
+
+  it('insere faixas manuais antes de recomendações pendentes do Autoplay preservando ordem FIFO', () => {
+    const queue = new TrackQueue(100);
+    const ap1: CompactTrack = { ...createDummyTrack(10), requestedBy: 'Autoplay' };
+    const u1: CompactTrack = { ...createDummyTrack(1), requestedBy: 'user_1' };
+    const u2: CompactTrack = { ...createDummyTrack(2), requestedBy: 'user_2' };
+
+    queue.enqueueBatch([ap1]);
+    expect(queue.enqueueBatchBeforeAutoplay([u1])).toBe(1);
+    expect(queue.getPage(1, 10).items.map((t) => t.id)).toEqual(['trk_1', 'trk_10']);
+
+    expect(queue.enqueueBatchBeforeAutoplay([u2])).toBe(1);
+    expect(queue.getPage(1, 10).items.map((t) => t.id)).toEqual(['trk_1', 'trk_2', 'trk_10']);
+  });
 });

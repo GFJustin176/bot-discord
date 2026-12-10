@@ -141,6 +141,29 @@ export class TrackQueue {
     return countToInsert;
   }
 
+  // Insere faixas manuais antes de recomendações pendentes do Autoplay no fim da fila.
+  public enqueueBatchBeforeAutoplay(tracks: readonly CompactTrack[]): number {
+    const available = this.remainingCapacity;
+    if (available <= 0 || tracks.length === 0) {
+      return 0;
+    }
+
+    const batch = tracks.slice(0, Math.min(tracks.length, available));
+    let insertIndex = this.items.length;
+    while (insertIndex > this.head && this.items[insertIndex - 1]?.requestedBy === 'Autoplay') {
+      insertIndex -= 1;
+    }
+
+    if (insertIndex === this.items.length) {
+      for (const track of batch) {
+        this.items.push(track);
+      }
+    } else {
+      this.items.splice(insertIndex, 0, ...batch);
+    }
+    return batch.length;
+  }
+
   // Retorna a próxima faixa sem removê-la da fila (usado pelo pré-buffer da faixa N+1).
   public peek(offset = 0): CompactTrack | undefined {
     const targetIndex = this.head + offset;
