@@ -278,6 +278,12 @@ describe('autoplay-resolver (YouTube Radio Mix & Deduplicação)', () => {
         artist: '30PRAUM',
         duration: 190,
       }),
+      JSON.stringify({
+        id: 'm3',
+        title: 'Xamã - Luxúria feat. Matuê',
+        artist: 'Bagua Records',
+        duration: 185,
+      }),
       JSON.stringify({ id: 't1', title: 'Teto - Paypal', artist: '30PRAUM', duration: 160 }),
       JSON.stringify({
         id: 'w1',

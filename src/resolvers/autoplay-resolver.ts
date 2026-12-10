@@ -201,6 +201,20 @@ export async function fetchAutoplayRecommendations(
     avoidArtists.add(seedArtist);
   }
 
+  const isArtistAvoided = (track: CompactTrack): boolean => {
+    const primary = extractPrimaryArtistKey(track);
+    if (primary && avoidArtists.has(primary)) {
+      return true;
+    }
+    const haystack = ` ${normalizeKeyText(track.title)} ${normalizeKeyText(track.artist)} `;
+    for (const avoided of avoidArtists) {
+      if (avoided.length >= 3 && haystack.includes(` ${avoided} `)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const isCandidateSeen = (track: CompactTrack): boolean => {
     const vid = extractVideoIdFromTrack(track);
     const key = buildTrackDedupeKey(track);
@@ -240,12 +254,7 @@ export async function fetchAutoplayRecommendations(
         continue;
       }
 
-      const candidateArtist = extractPrimaryArtistKey(candidate);
-      if (
-        candidateArtist &&
-        avoidArtists.has(candidateArtist) &&
-        fallbackCandidates.length >= limit
-      ) {
+      if (isArtistAvoided(candidate) && fallbackCandidates.length >= limit) {
         continue;
       }
 
@@ -288,7 +297,7 @@ export async function fetchAutoplayRecommendations(
       markCandidateSeen(finalCandidate);
       const finalArtist = extractPrimaryArtistKey(finalCandidate);
 
-      if (finalArtist && avoidArtists.has(finalArtist)) {
+      if (isArtistAvoided(finalCandidate)) {
         if (fallbackCandidates.length < limit) {
           fallbackCandidates.push(finalCandidate);
         }
