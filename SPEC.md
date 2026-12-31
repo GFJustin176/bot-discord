@@ -178,14 +178,18 @@ export class TrackQueue {
   - Ao ativar (`enable`) enquanto uma música já está tocando como faixa única (com fila vazia e sem ingestão de playlist em andamento), a sessão agenda o preenchimento do Autoplay para os **20 segundos finais** da faixa atual (ou dispara imediatamente caso faltem `<= 20s` ou a duração seja desconhecida) para que a faixa $N+1$ entre no pré-buffer em RAM sem ocupar a fila antecipadamente.
   - Exibido também nos comandos `/queue` (`!queue`), `/np` (`!np`) e `/config` (`!status`) para visibilidade do estado atual (`Autoplay: on | off`).
 
-### 2. Motor de Recomendação por Gênero/Estilo (`autoplay-resolver.ts`)
-- **Fonte Algorítmica (`YouTube / YouTube Music Radio Mix — RD<videoId>`):**
-  - Utiliza o gerador nativo de Mix/Rádio do YouTube (`https://www.youtube.com/watch?v=<videoId>&list=RD<videoId>`) extraído via `yt-dlp --no-cookies --flat-playlist --dump-json --no-warnings --playlist-end 40` (sem cookies para evitar viés de histórico da conta e com janela de 40 itens para alcançar os artistas variados do mesmo gênero além das primeiras posições concentradas no artista-semente).
-  - **Faixa-semente do YouTube ou YouTube Music (`yt_<videoId>` / `ytm_<videoId>`):** Extrai o `videoId` diretamente do ID/URL da faixa-semente.
-  - **Faixa-semente do Spotify (`sp_<spotifyId>`):** Resolve primeiro o `videoId` correspondente no YouTube Music/YouTube via `resolveSingleYoutubeTrack(seedTrack.locator, 'ytmusic')` e, em seguida, extrai o Mix `RD<videoId>` daquele vídeo.
-- **Deduplicação Canônica e Diversidade de Artistas (`playedHistory` & `recentArtists`):**
-  - A `GuildSession` armazena um histórico circular (até `500` itens) contendo os IDs de vídeo (`videoId`) e chaves canônicas normalizadas (`artistaReal + títuloLimpo` com normalização `NFD` sem acentos, sem numeração inicial, sem sufixos `ft./feat./prod.` dentro ou fora de parênteses e extraindo o artista real do padrão `"Artista - Música"` do título para ignorar nomes de canais de clipe/letra/gravadora como `30PRAUM`, `Lyrical Lemonade` ou `VEVO`).
-  - **Rotação de Artistas:** Extrai o artista principal efetivo de cada candidato e evita repetir o artista da `seedTrack` e os últimos artistas reproduzidos recentemente (`excludeArtists`, janela dos últimos 3 artistas), limitando também a no máximo 1 faixa por artista por busca (recorrendo ao mesmo artista apenas como fallback caso toda a janela de 40 itens do Mix não possua outro artista inédito).
+### 2. Motor de Recomendação Multi-Semente estilo Rythm.fm (`ytmusic-innertube.ts` + `autoplay-resolver.ts`)
+- **Fonte Primária via InnerTube `WEB_REMIX` (`music.youtube.com/youtubei/v1/next`):**
+  - Consulta diretamente via `fetch` nativo (`RDAMVM<videoId>`, `params: "wAEB"`, sem cookies ou API keys, timeout `4s` e cache LRU em memória de 32 mixes) obtendo lotes de 50 faixas com artistas estruturados, `albumId`, métricas reais (`views` e `likes`) e chips dinâmicos de subgênero (`RDATG...`/`RDATg...`).
+  - **Fallback Automático:** Caso o endpoint `WEB_REMIX` falhe ou não retorne candidatos, aciona automaticamente `yt-dlp --no-cookies --flat-playlist --dump-json --playlist-end 40`.
+  - **Faixa-semente do Spotify (`sp_<spotifyId>`):** Resolve o `videoId` correspondente no YouTube Music (com cache LRU de 64 IDs para evitar novas resoluções da mesma semente).
+- **Janela Multi-Semente (`primeSeedTrack` + até 12 `seedTracks`) e Regra de 15% (`GuildSession`):**
+  - A primeira faixa tocada com o player ocioso define a `primeSeedTrack` (âncora imutável ★, preservada durante toda a sessão).
+  - Faixas subsequentes só entram em `seedTracks` após serem efetivamente ouvidas por **$\ge 15\%$** da duração (descontando pausas); faixas puladas antes de 15% entram apenas no histórico de exclusão e não contaminam o gênero da rádio. Ao atingir o limite de 12 sementes, remove-se a semente mais antiga distinta de `primeSeedTrack`.
+- **Ranking Híbrido Multi-Semente, Deduplicação e Diversidade:**
+  - Combina até 3 âncoras (`primeSeedTrack`, semente mais recente e penúltima semente qualificada ou chip de subgênero `RDATG`/`RDATg`) via pontuação híbrida: co-ocorrência multi-semente (*Jaccard*, 40%), *Reciprocal Rank Fusion* ponderado (30%), confiança de engajamento (*Wilson Score* $z = 1.96$ sobre `likes/views` + piso logarítmico, 20%) e afinidade de duração (10%).
+  - **Deduplicação e Diversidade:** Aplica histórico circular de até 500 faixas com chave canônica `NFD`, rotação de artistas (`excludeArtists`, janela dos últimos 3 artistas) e supressão de faixas do mesmo `albumId` da música atual (recorrendo a mesmo álbum/artista apenas como último fallback).
+  - Exibe a `Semente Principal (★)` e contagem `N/12` em `/config` (`!status`).
 
 ### 3. Gatilhos de Acionamento aos 20 Segundos Finais (Música Sozinha vs. Playlist)
 1. **Agendamento Faltando 20 Segundos (`AUTOPLAY_LEAD_TIME_MS = 20_000`, 1 faixa por vez):**
