@@ -5,7 +5,12 @@ import {
   buildVariantMatchRules,
   matchesVariantRules,
 } from '../queue/track.js';
-import { runProcessToBuffer, streamProcessLines } from '../utils/process-runner.js';
+import {
+  runProcessToBuffer,
+  runYtDlpWithCookiePriority,
+  streamProcessLines,
+} from '../utils/process-runner.js';
+import { searchYoutubeMusic, selectBestInnerTubeCandidate } from './ytmusic-innertube.js';
 
 interface YtDlpJsonItem {
   readonly id?: string;
@@ -111,7 +116,8 @@ export async function* chunkPlaylistStream(
 }
 
 /**
- * Resolve uma única faixa ou busca textual via yt-dlp.
+ * Resolve uma única faixa ou busca textual priorizando InnerTube WEB_REMIX (buscas textuais)
+ * e recorrendo ao yt-dlp com prioridade --no-cookies como fallback.
  */
 export async function resolveSingleYoutubeTrack(
   queryOrUrl: string,
@@ -119,26 +125,75 @@ export async function resolveSingleYoutubeTrack(
   requestedBy?: string,
   signal?: AbortSignal,
   processRunner = runProcessToBuffer,
+  searchImpl?: typeof searchYoutubeMusic,
 ): Promise<CompactTrack> {
-  const { ytdlpPath, ytdlpCookieArgs } = getEnvConfig();
   const isUrl = queryOrUrl.startsWith('http://') || queryOrUrl.startsWith('https://');
+
+  // Aciona busca rápida via InnerTube quando não há runner customizado injetado (ou quando searchImpl é explícito).
+  const activeSearch =
+    searchImpl ?? (processRunner === runProcessToBuffer ? searchYoutubeMusic : undefined);
+
+  if (!isUrl && activeSearch) {
+    try {
+      const songCandidates = await activeSearch(queryOrUrl, {
+        targetSource: source,
+        requestedBy,
+        songsOnly: true,
+        signal,
+      });
+      const songMatch = selectBestInnerTubeCandidate(songCandidates, queryOrUrl, 0, 25, false);
+      if (songMatch) {
+        return songMatch;
+      }
+
+      const generalCandidates = await activeSearch(queryOrUrl, {
+        targetSource: source,
+        requestedBy,
+        songsOnly: false,
+        signal,
+      });
+      const generalMatch = selectBestInnerTubeCandidate(
+        generalCandidates,
+        queryOrUrl,
+        0,
+        25,
+        false,
+      );
+      if (generalMatch) {
+        return generalMatch;
+      }
+    } catch {
+      if (signal?.aborted) {
+        throw new Error('Busca cancelada via AbortSignal.');
+      }
+      // Falha ou timeout no InnerTube cai automaticamente para o yt-dlp.
+    }
+  }
+
+  const { ytdlpPath, ytdlpCookieArgs } = getEnvConfig();
   const target = isUrl ? queryOrUrl : `ytsearch5:${queryOrUrl}`;
 
-  const args = [
+  const baseArgs = [
+    '--ignore-config',
     '--dump-single-json',
     '--no-playlist',
     '--flat-playlist',
     '--no-warnings',
     '--geo-bypass',
-    ...ytdlpCookieArgs,
     target,
   ];
 
-  const buffer = await processRunner(ytdlpPath, args, {
-    signal,
-    timeoutMs: 20_000,
-    maxBytes: 5 * 1024 * 1024,
-  });
+  const buffer = await runYtDlpWithCookiePriority(
+    ytdlpPath,
+    baseArgs,
+    ytdlpCookieArgs,
+    {
+      signal,
+      timeoutMs: 20_000,
+      maxBytes: 5 * 1024 * 1024,
+    },
+    processRunner,
+  );
 
   const text = buffer.toString('utf-8').trim();
   const parsed = JSON.parse(text) as YtDlpJsonItem & { entries?: YtDlpJsonItem[] };
@@ -166,9 +221,9 @@ export async function resolveSingleYoutubeTrack(
 
 /**
  * Resolve uma playlist do YouTube ou YouTube Music de até 25.000 músicas em streaming NDJSON.
- * A primeira faixa é emitida imediatamente; as demais chegam progressivamente em lotes.
+ * Prioriza --no-cookies e recorre a cookies apenas se nenhuma faixa for emitida.
  */
-export function resolveYoutubePlaylistStream(
+export async function* resolveYoutubePlaylistStream(
   playlistUrl: string,
   source: TrackSource,
   requestedBy?: string,
@@ -176,17 +231,42 @@ export function resolveYoutubePlaylistStream(
   signal?: AbortSignal,
 ): AsyncGenerator<CompactTrack[], void, undefined> {
   const { ytdlpPath, ytdlpCookieArgs } = getEnvConfig();
-  const args = [
+  const baseArgs = [
+    '--ignore-config',
     '--flat-playlist',
     '--dump-json',
     '--no-warnings',
     '--ignore-errors',
     '--playlist-end',
     String(maxTracks),
-    ...ytdlpCookieArgs,
     playlistUrl,
   ];
 
-  const lines = streamProcessLines(ytdlpPath, args, { signal });
-  return chunkPlaylistStream(lines, source, requestedBy, maxTracks, 100);
+  let emittedAny = false;
+  const primaryLines = streamProcessLines(ytdlpPath, ['--no-cookies', ...baseArgs], { signal });
+  for await (const batch of chunkPlaylistStream(
+    primaryLines,
+    source,
+    requestedBy,
+    maxTracks,
+    100,
+  )) {
+    emittedAny = true;
+    yield batch;
+  }
+
+  if (!emittedAny && !signal?.aborted && ytdlpCookieArgs.length > 0) {
+    const fallbackLines = streamProcessLines(ytdlpPath, [...ytdlpCookieArgs, ...baseArgs], {
+      signal,
+    });
+    for await (const batch of chunkPlaylistStream(
+      fallbackLines,
+      source,
+      requestedBy,
+      maxTracks,
+      100,
+    )) {
+      yield batch;
+    }
+  }
 }

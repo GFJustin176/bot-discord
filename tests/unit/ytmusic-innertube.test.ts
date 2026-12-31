@@ -3,7 +3,10 @@ import {
   fetchYoutubeMusicRadio,
   parseDurationTextToMs,
   parseInnerTubeNextResponse,
+  parseInnerTubeSearchResponse,
   parseMetricCount,
+  searchYoutubeMusic,
+  selectBestInnerTubeCandidate,
 } from '../../src/resolvers/ytmusic-innertube.js';
 
 describe('ytmusic-innertube (Parser WEB_REMIX e Cliente HTTP)', () => {
@@ -184,5 +187,112 @@ describe('ytmusic-innertube (Parser WEB_REMIX e Cliente HTTP)', () => {
     await expect(
       fetchYoutubeMusicRadio('abc123', { fetchImpl: errorFetch as unknown as typeof fetch }),
     ).rejects.toThrow('HTTP 503');
+  });
+
+  it('extrai candidatos de /youtubei/v1/search e aplica regras de variante e duração ±25s', async () => {
+    const searchPayload = {
+      contents: {
+        tabbedSearchResultsRenderer: {
+          tabs: [
+            {
+              tabRenderer: {
+                content: {
+                  sectionListRenderer: {
+                    contents: [
+                      {
+                        musicShelfRenderer: {
+                          contents: [
+                            {
+                              musicResponsiveListItemRenderer: {
+                                playlistItemData: { videoId: 'JQ34aqP_9u8' },
+                                flexColumns: [
+                                  {
+                                    musicResponsiveListItemFlexColumnRenderer: {
+                                      text: { runs: [{ text: 'HYPNOTIC (Super Slowed)' }] },
+                                    },
+                                  },
+                                  {
+                                    musicResponsiveListItemFlexColumnRenderer: {
+                                      text: {
+                                        runs: [
+                                          { text: 'ATLXS' },
+                                          { text: ' • ' },
+                                          { text: 'HYPNOTIC' },
+                                          { text: ' • ' },
+                                          { text: '1:58' },
+                                        ],
+                                      },
+                                    },
+                                  },
+                                ],
+                              },
+                            },
+                            {
+                              musicResponsiveListItemRenderer: {
+                                playlistItemData: { videoId: 'OG0REmJEG2Y' },
+                                flexColumns: [
+                                  {
+                                    musicResponsiveListItemFlexColumnRenderer: {
+                                      text: { runs: [{ text: 'HYPNOTIC' }] },
+                                    },
+                                  },
+                                  {
+                                    musicResponsiveListItemFlexColumnRenderer: {
+                                      text: {
+                                        runs: [
+                                          { text: 'ATLXS' },
+                                          { text: ' • ' },
+                                          { text: 'HYPNOTIC' },
+                                          { text: ' • ' },
+                                          { text: '1:40' },
+                                        ],
+                                      },
+                                    },
+                                  },
+                                ],
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          ],
+        },
+      },
+    };
+
+    const tracks = parseInnerTubeSearchResponse(searchPayload, 'ytmusic', 'u1');
+    expect(tracks).toHaveLength(2);
+    expect(tracks[1]?.id).toBe('ytm_OG0REmJEG2Y');
+    expect(tracks[1]?.durationMs).toBe(100_000);
+    expect(tracks[1]?.artist).toBe('ATLXS');
+
+    const normal = selectBestInnerTubeCandidate(tracks, 'HYPNOTIC', 99_000, 25);
+    expect(normal?.id).toBe('ytm_OG0REmJEG2Y');
+
+    const superSlowed = selectBestInnerTubeCandidate(
+      tracks,
+      'HYPNOTIC (Super Slowed)',
+      118_000,
+      25,
+    );
+    expect(superSlowed?.id).toBe('ytm_JQ34aqP_9u8');
+
+    const fetchMock = vi.fn(
+      async () => new Response(JSON.stringify(searchPayload), { status: 200 }),
+    );
+    const fetched = await searchYoutubeMusic('ATLXS HYPNOTIC', {
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    expect(fetched).toHaveLength(2);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toContain('music.youtube.com/youtubei/v1/search');
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    expect(body.query).toBe('ATLXS HYPNOTIC');
+    expect(typeof body.params).toBe('string');
   });
 });

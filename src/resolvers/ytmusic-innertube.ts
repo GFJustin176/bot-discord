@@ -1,7 +1,28 @@
-import type { CompactTrack, TrackSource } from '../queue/track.js';
+import {
+  type CompactTrack,
+  type TrackSource,
+  buildVariantMatchRules,
+  matchesVariantRules,
+} from '../queue/track.js';
 
 const INNERTUBE_NEXT_URL = 'https://music.youtube.com/youtubei/v1/next?prettyPrint=false';
+const INNERTUBE_SEARCH_URL = 'https://music.youtube.com/youtubei/v1/search?prettyPrint=false';
+const INNERTUBE_SONGS_SEARCH_PARAMS = 'EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D';
 const DEFAULT_TIMEOUT_MS = 4_000;
+const INNERTUBE_HEADERS = {
+  'Content-Type': 'application/json',
+  Origin: 'https://music.youtube.com',
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+} as const;
+const INNERTUBE_CLIENT_CONTEXT = {
+  client: {
+    clientName: 'WEB_REMIX',
+    clientVersion: '1.20250101.01.00',
+    hl: 'en',
+    gl: 'US',
+  },
+} as const;
 
 export interface InnerTubeRadioItem {
   readonly track: CompactTrack;
@@ -283,21 +304,9 @@ export async function fetchYoutubeMusicRadio(
   try {
     const response = await fetchFn(INNERTUBE_NEXT_URL, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Origin: 'https://music.youtube.com',
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      },
+      headers: INNERTUBE_HEADERS,
       body: JSON.stringify({
-        context: {
-          client: {
-            clientName: 'WEB_REMIX',
-            clientVersion: '1.20250101.01.00',
-            hl: 'en',
-            gl: 'US',
-          },
-        },
+        context: INNERTUBE_CLIENT_CONTEXT,
         videoId,
         playlistId,
         params,
@@ -312,6 +321,329 @@ export async function fetchYoutubeMusicRadio(
 
     const payload: unknown = await response.json();
     return parseInnerTubeNextResponse(payload, targetSource);
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+export interface SearchYoutubeMusicOptions {
+  readonly targetSource?: TrackSource;
+  readonly requestedBy?: string;
+  readonly songsOnly?: boolean;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+  readonly fetchImpl?: typeof fetch;
+}
+
+const DURATION_TOKEN_RE = /^\d{1,2}:\d{2}(?::\d{2})?$/;
+const SEARCH_TYPE_LABELS = new Set(['song', 'video', 'single', 'ep', 'album', 'artist']);
+
+function parseSearchSubtitleRuns(runs: readonly TextRun[]): {
+  readonly artist: string;
+  readonly durationMs: number;
+  readonly albumId?: string;
+} {
+  const taggedArtists: string[] = [];
+  const fallbackSegments: string[] = [];
+  let durationMs = 0;
+  let albumId: string | undefined;
+
+  for (const run of runs) {
+    const text = typeof run.text === 'string' ? run.text.trim() : '';
+    if (!text || text === '•' || text === ',' || text === '&') continue;
+
+    if (DURATION_TOKEN_RE.test(text)) {
+      durationMs = parseDurationTextToMs(text);
+      continue;
+    }
+
+    if (SEARCH_TYPE_LABELS.has(text.toLowerCase())) {
+      continue;
+    }
+
+    const browse = run.navigationEndpoint?.browseEndpoint;
+    const pageType =
+      browse?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType;
+
+    if (pageType === 'MUSIC_PAGE_TYPE_ARTIST' || pageType === 'MUSIC_PAGE_TYPE_USER_CHANNEL') {
+      taggedArtists.push(text);
+      continue;
+    }
+    if (pageType === 'MUSIC_PAGE_TYPE_ALBUM' && browse?.browseId) {
+      albumId = browse.browseId;
+      continue;
+    }
+    if (!/\b(?:views?|plays?|likes?|subscribers?|monthly)\b/i.test(text)) {
+      fallbackSegments.push(text);
+    }
+  }
+
+  const artist =
+    taggedArtists.length > 0
+      ? taggedArtists.join(', ')
+      : (fallbackSegments[0] ?? 'Artista Desconhecido');
+
+  return { artist, durationMs, albumId };
+}
+
+function buildSearchCompactTrack(
+  videoId: string,
+  title: string,
+  artist: string,
+  durationMs: number,
+  targetSource: TrackSource,
+  requestedBy?: string,
+  albumId?: string,
+): CompactTrack {
+  const prefix = targetSource === 'ytmusic' ? 'ytm' : 'yt';
+  const baseUrl =
+    targetSource === 'ytmusic'
+      ? 'https://music.youtube.com/watch?v='
+      : 'https://www.youtube.com/watch?v=';
+  const watchUrl = `${baseUrl}${videoId}`;
+
+  return {
+    id: `${prefix}_${videoId}`,
+    source: targetSource,
+    title,
+    artist,
+    durationMs,
+    locator: watchUrl,
+    webpageUrl: watchUrl,
+    requestedBy,
+    albumId,
+  };
+}
+
+function parseResponsiveListItem(
+  renderer: Record<string, unknown>,
+  targetSource: TrackSource,
+  requestedBy?: string,
+): CompactTrack | undefined {
+  const flexColumns = Array.isArray(renderer.flexColumns) ? renderer.flexColumns : [];
+  const col0Runs = asRuns(
+    asRecord(asRecord(flexColumns[0])?.musicResponsiveListItemFlexColumnRenderer)?.text,
+  );
+  const col1Runs = asRuns(
+    asRecord(asRecord(flexColumns[1])?.musicResponsiveListItemFlexColumnRenderer)?.text,
+  );
+
+  const overlayPlay = asRecord(
+    asRecord(asRecord(renderer.overlay)?.musicItemThumbnailOverlayRenderer)?.content,
+  )?.musicPlayButtonRenderer;
+  const overlayVid = asRecord(
+    asRecord(asRecord(overlayPlay)?.playNavigationEndpoint)?.watchEndpoint,
+  )?.videoId;
+  const col0Vid = asRecord(
+    asRecord(col0Runs[0]?.navigationEndpoint as unknown)?.watchEndpoint,
+  )?.videoId;
+  const itemDataVid = asRecord(renderer.playlistItemData)?.videoId;
+
+  const rawVid = itemDataVid ?? overlayVid ?? col0Vid;
+  const videoId = typeof rawVid === 'string' ? rawVid.trim() : '';
+  const title = joinRunsText(col0Runs);
+  if (!videoId || !title) {
+    return undefined;
+  }
+
+  const { artist, durationMs, albumId } = parseSearchSubtitleRuns(col1Runs);
+  return buildSearchCompactTrack(
+    videoId,
+    title,
+    artist,
+    durationMs,
+    targetSource,
+    requestedBy,
+    albumId,
+  );
+}
+
+/**
+ * Analisa o JSON retornado por /youtubei/v1/search (WEB_REMIX), extraindo faixas
+ * de cards de topo (musicCardShelfRenderer), prateleiras (musicShelfRenderer) e itens diretos.
+ */
+export function parseInnerTubeSearchResponse(
+  payload: unknown,
+  targetSource: TrackSource = 'ytmusic',
+  requestedBy?: string,
+): CompactTrack[] {
+  const root = asRecord(payload);
+  const tabbed = asRecord(asRecord(root?.contents)?.tabbedSearchResultsRenderer);
+  const tabs = Array.isArray(tabbed?.tabs) ? tabbed.tabs : [];
+  const firstTab = asRecord(asRecord(tabs[0])?.tabRenderer);
+  const sectionList = asRecord(asRecord(firstTab?.content)?.sectionListRenderer);
+  const sections = Array.isArray(sectionList?.contents) ? sectionList.contents : [];
+
+  const tracks: CompactTrack[] = [];
+  const seenVideoIds = new Set<string>();
+
+  const pushUnique = (track: CompactTrack | undefined): void => {
+    if (!track) return;
+    const vid = track.id.slice(track.id.indexOf('_') + 1);
+    if (!vid || seenVideoIds.has(vid)) return;
+    seenVideoIds.add(vid);
+    tracks.push(track);
+  };
+
+  const collectShelfItems = (contents: unknown): void => {
+    if (!Array.isArray(contents)) return;
+    for (const entry of contents) {
+      const record = asRecord(entry);
+      const listItem = asRecord(record?.musicResponsiveListItemRenderer);
+      if (listItem) {
+        pushUnique(parseResponsiveListItem(listItem, targetSource, requestedBy));
+        continue;
+      }
+      const nestedShelf = asRecord(record?.musicShelfRenderer);
+      if (nestedShelf) {
+        collectShelfItems(nestedShelf.contents);
+      }
+    }
+  };
+
+  for (const section of sections) {
+    const rec = asRecord(section);
+    if (!rec) continue;
+
+    const card = asRecord(rec.musicCardShelfRenderer);
+    if (card) {
+      const titleRuns = asRuns(card.title);
+      const title = joinRunsText(titleRuns);
+      const navVid = asRecord(
+        asRecord(titleRuns[0]?.navigationEndpoint as unknown)?.watchEndpoint,
+      )?.videoId;
+      const tapVid = asRecord(asRecord(card.onTap)?.watchEndpoint)?.videoId;
+      const rawVid = navVid ?? tapVid;
+      const videoId = typeof rawVid === 'string' ? rawVid.trim() : '';
+      if (videoId && title) {
+        const { artist, durationMs, albumId } = parseSearchSubtitleRuns(asRuns(card.subtitle));
+        pushUnique(
+          buildSearchCompactTrack(
+            videoId,
+            title,
+            artist,
+            durationMs,
+            targetSource,
+            requestedBy,
+            albumId,
+          ),
+        );
+      }
+      collectShelfItems(card.contents);
+      continue;
+    }
+
+    const shelf = asRecord(rec.musicShelfRenderer);
+    if (shelf) {
+      collectShelfItems(shelf.contents);
+      continue;
+    }
+
+    const itemSection = asRecord(rec.itemSectionRenderer);
+    if (itemSection) {
+      collectShelfItems(itemSection.contents);
+    }
+  }
+
+  return tracks;
+}
+
+/**
+ * Seleciona o candidato mais compatível respeitando regras de variante (slowed/sped up/normal)
+ * e, quando informada, tolerância de duração em segundos.
+ */
+export function selectBestInnerTubeCandidate(
+  candidates: readonly CompactTrack[],
+  matchTitle: string,
+  expectedDurationMs = 0,
+  toleranceSec = 25,
+  allowUnmatchedFallback = false,
+): CompactTrack | undefined {
+  if (candidates.length === 0) {
+    return undefined;
+  }
+
+  const rules = buildVariantMatchRules(matchTitle);
+  const variantMatches = candidates.filter((c) => matchesVariantRules(c.title, rules));
+
+  if (expectedDurationMs > 0) {
+    const expectedSec = Math.round(expectedDurationMs / 1000);
+    const minSec = Math.max(1, expectedSec - toleranceSec);
+    const maxSec = expectedSec + toleranceSec;
+
+    const exactDurationMatch = variantMatches.find((c) => {
+      if (c.durationMs <= 0) return false;
+      const sec = Math.round(c.durationMs / 1000);
+      return sec >= minSec && sec <= maxSec;
+    });
+    if (exactDurationMatch) {
+      return exactDurationMatch;
+    }
+
+    const unknownDurationMatch = variantMatches.find((c) => c.durationMs <= 0);
+    if (unknownDurationMatch) {
+      return unknownDurationMatch;
+    }
+  }
+
+  if (variantMatches.length > 0) {
+    return variantMatches[0];
+  }
+
+  return allowUnmatchedFallback ? candidates[0] : undefined;
+}
+
+/**
+ * Executa busca textual rápida no YouTube Music via InnerTube (WEB_REMIX) sem subprocessos.
+ */
+export async function searchYoutubeMusic(
+  query: string,
+  options: SearchYoutubeMusicOptions = {},
+): Promise<CompactTrack[]> {
+  const trimmed = query.trim();
+  if (!trimmed) {
+    return [];
+  }
+
+  const fetchFn = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const targetSource = options.targetSource ?? 'ytmusic';
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = (): void => controller.abort();
+
+  if (options.signal) {
+    if (options.signal.aborted) {
+      controller.abort();
+    } else {
+      options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  try {
+    const body: Record<string, unknown> = {
+      context: INNERTUBE_CLIENT_CONTEXT,
+      query: trimmed,
+    };
+    if (options.songsOnly !== false) {
+      body.params = INNERTUBE_SONGS_SEARCH_PARAMS;
+    }
+
+    const response = await fetchFn(INNERTUBE_SEARCH_URL, {
+      method: 'POST',
+      headers: INNERTUBE_HEADERS,
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      throw new Error(`InnerTube WEB_REMIX search retornou HTTP ${response.status}`);
+    }
+
+    const payload: unknown = await response.json();
+    return parseInnerTubeSearchResponse(payload, targetSource, options.requestedBy);
   } finally {
     clearTimeout(timer);
     options.signal?.removeEventListener('abort', onExternalAbort);

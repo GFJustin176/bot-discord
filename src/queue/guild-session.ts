@@ -70,6 +70,7 @@ export class GuildSession {
   private primeSeedTrack?: CompactTrack;
   private seedTracks: CompactTrack[] = [];
   private readonly qualifiedSeedIds = new Set<string>();
+  private currentTrackDiskQualified = false;
   private readonly playedInThreadIds = new Set<string>();
   private readonly historyIds = new Set<string>();
   private readonly historyKeys = new Set<string>();
@@ -260,13 +261,23 @@ export class GuildSession {
     }
   }
 
+  private markTrackListenQualified(track: CompactTrack): void {
+    if (!this.qualifiedSeedIds.has(track.id)) {
+      this.qualifyTrackForSeed(track);
+    }
+    if (!this.currentTrackDiskQualified && this.currentTrack?.id === track.id) {
+      this.currentTrackDiskQualified = true;
+      void this.prebufferCache.notifyTrackQualified(this.guildId, track);
+    }
+  }
+
   private checkCurrentTrackSeedQualification(): void {
     const track = this.currentTrack;
-    if (!track || track.durationMs <= 0 || this.qualifiedSeedIds.has(track.id)) {
+    if (!track || track.durationMs <= 0) {
       return;
     }
     if (this.getCurrentTrackElapsedMs() >= track.durationMs * SEED_QUALIFICATION_RATIO) {
-      this.qualifyTrackForSeed(track);
+      this.markTrackListenQualified(track);
     }
   }
 
@@ -275,21 +286,21 @@ export class GuildSession {
     if (this.destroyed || this.trackPaused || track.durationMs <= 0) {
       return;
     }
-    if (this.qualifiedSeedIds.has(track.id)) {
+    if (this.qualifiedSeedIds.has(track.id) && this.currentTrackDiskQualified) {
       return;
     }
 
     const requiredMs = Math.ceil(track.durationMs * SEED_QUALIFICATION_RATIO);
     const remainingMs = Math.max(0, requiredMs - this.getCurrentTrackElapsedMs());
     if (remainingMs === 0) {
-      this.qualifyTrackForSeed(track);
+      this.markTrackListenQualified(track);
       return;
     }
 
     this.seedQualificationTimer = setTimeout(() => {
       this.seedQualificationTimer = undefined;
       if (!this.destroyed && !this.trackPaused && this.currentTrack?.id === track.id) {
-        this.qualifyTrackForSeed(track);
+        this.markTrackListenQualified(track);
       }
     }, remainingMs);
     this.seedQualificationTimer.unref?.();
@@ -640,8 +651,10 @@ export class GuildSession {
         this.trackAbortController = controller;
 
         try {
-          // Carrega prioritariamente a faixa atual (N) e inicia a reprodução antes de disparar o pré-buffer de N+1.
-          const prebuffered = await this.prebufferCache.acquire(this.guildId, nextTrack);
+          // Usa modo progressivo (Tee-Stream) apenas em partida a frio; se já estiver em RAM/disco retorna imediatamente.
+          const prebuffered = await this.prebufferCache.acquire(this.guildId, nextTrack, {
+            progressive: true,
+          });
           if (controller.signal.aborted || this.destroyed) {
             return this.currentTrack;
           }
@@ -653,19 +666,19 @@ export class GuildSession {
             this.player.play(resource);
           }
 
-          // Reinicia o contador de falhas consecutivas e marca início da reprodução para o timer do Autoplay.
+          // Reinicia o contador de falhas consecutivas e marca início da reprodução para timers de qualificação/Autoplay.
           consecutiveFailures = 0;
           this.trackElapsedBeforePauseMs = 0;
           this.trackResumedAtMs = Date.now();
           this.trackPaused = false;
+          this.currentTrackDiskQualified = false;
           this.lastPlayedTrack = nextTrack;
           this.recordHistory(nextTrack);
           this.recordRecentArtist(nextTrack);
           if (this.seedTracks.length === 0) {
             this.resetAutoplaySeeds(nextTrack);
-          } else {
-            this.scheduleSeedQualification(nextTrack);
           }
+          this.scheduleSeedQualification(nextTrack);
 
           // Com a faixa N já tocando na RAM, dispara em background o pré-carregamento da faixa N+1.
           this.triggerNextTrackPrefetch();

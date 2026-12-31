@@ -12,20 +12,10 @@ export type ContainerFormat = 'webm' | 'ogg' | 'unknown';
  */
 export function detectContainerFormat(buffer: Buffer): ContainerFormat {
   if (buffer.length >= 4) {
-    if (
-      buffer[0] === 0x1a &&
-      buffer[1] === 0x45 &&
-      buffer[2] === 0xdf &&
-      buffer[3] === 0xa3
-    ) {
+    if (buffer[0] === 0x1a && buffer[1] === 0x45 && buffer[2] === 0xdf && buffer[3] === 0xa3) {
       return 'webm';
     }
-    if (
-      buffer[0] === 0x4f &&
-      buffer[1] === 0x67 &&
-      buffer[2] === 0x67 &&
-      buffer[3] === 0x53
-    ) {
+    if (buffer[0] === 0x4f && buffer[1] === 0x67 && buffer[2] === 0x67 && buffer[3] === 0x53) {
       return 'ogg';
     }
   }
@@ -42,6 +32,23 @@ export function createLowJitterAudioResource(
   audio: PrebufferedAudio,
   signal?: AbortSignal,
 ): AudioResource {
+  if (audio.mode === 'progressive') {
+    const onAbort = (): void => {
+      if (!audio.stream.destroyed) {
+        audio.stream.destroy();
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    audio.stream.once('close', () => {
+      signal?.removeEventListener('abort', onAbort);
+    });
+
+    return createAudioResource(audio.stream, {
+      inputType: audio.container === 'ogg' ? StreamType.OggOpus : StreamType.WebmOpus,
+      inlineVolume: false,
+    });
+  }
+
   if (audio.mode === 'ram') {
     const container = detectContainerFormat(audio.buffer);
 
@@ -105,9 +112,11 @@ export function createLowJitterAudioResource(
       killFfmpeg();
     });
 
-    Readable.from(audio.buffer, { objectMode: false }).pipe(ffmpeg.stdin).on('error', () => {
-      // Ignora erro de pipe fechado caso o usuário pule a música durante a leitura.
-    });
+    Readable.from(audio.buffer, { objectMode: false })
+      .pipe(ffmpeg.stdin)
+      .on('error', () => {
+        // Ignora erro de pipe fechado caso o usuário pule a música durante a leitura.
+      });
 
     return createAudioResource(ffmpeg.stdout, {
       inputType: StreamType.WebmOpus,
@@ -170,4 +179,3 @@ export function createLowJitterAudioResource(
     inlineVolume: false,
   });
 }
-

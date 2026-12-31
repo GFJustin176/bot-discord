@@ -12,6 +12,8 @@ export interface AppEnvConfig {
   readonly commandPrefix: string;
   readonly maxQueueSize: number;
   readonly maxRamBufferBytes: number;
+  readonly audioCacheMaxBytes: number;
+  readonly audioCacheDir: string;
   readonly spotifyClientId?: string;
   readonly spotifyClientSecret?: string;
   readonly spotifyHasCredentials: boolean;
@@ -22,6 +24,8 @@ export interface AppEnvConfig {
 
 const DEFAULT_MAX_QUEUE_SIZE = 25_000;
 const DEFAULT_MAX_RAM_BUFFER_MB = 25;
+const DEFAULT_AUDIO_CACHE_MAX_MB = 512;
+const VALID_AUDIO_CACHE_MB = new Set([0, 256, 512, 1024]);
 
 // Localiza o caminho do executável priorizando variável de ambiente, caminhos conhecidos do Windows ou PATH global.
 function resolveBinaryPath(
@@ -72,6 +76,12 @@ export function parseEnvConfig(rawEnv: Record<string, string | undefined>): AppE
       ? parsedRamMb
       : DEFAULT_MAX_RAM_BUFFER_MB;
 
+  const parsedCacheMb = Number.parseInt(rawEnv.AUDIO_CACHE_MAX_MB ?? '', 10);
+  const audioCacheMaxMb = VALID_AUDIO_CACHE_MB.has(parsedCacheMb)
+    ? parsedCacheMb
+    : DEFAULT_AUDIO_CACHE_MAX_MB;
+  const audioCacheDir = resolve(process.cwd(), 'data', 'audio-cache');
+
   const spotifyClientId = rawEnv.SPOTIFY_CLIENT_ID?.trim() || undefined;
   const spotifyClientSecret = rawEnv.SPOTIFY_CLIENT_SECRET?.trim() || undefined;
   const spotifyHasCredentials = Boolean(spotifyClientId && spotifyClientSecret);
@@ -107,6 +117,8 @@ export function parseEnvConfig(rawEnv: Record<string, string | undefined>): AppE
     commandPrefix,
     maxQueueSize,
     maxRamBufferBytes: ramMb * 1024 * 1024,
+    audioCacheMaxBytes: audioCacheMaxMb * 1024 * 1024,
+    audioCacheDir,
     spotifyClientId,
     spotifyClientSecret,
     spotifyHasCredentials,
@@ -125,4 +137,3 @@ export function getEnvConfig(): AppEnvConfig {
   }
   return cachedEnvConfig;
 }
-

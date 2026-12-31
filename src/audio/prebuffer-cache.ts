@@ -1,7 +1,19 @@
+import type { PassThrough } from 'node:stream';
 import { getEnvConfig } from '../config/env.js';
 import { type CompactTrack, buildVariantMatchRules } from '../queue/track.js';
+import {
+  searchYoutubeMusic,
+  selectBestInnerTubeCandidate,
+} from '../resolvers/ytmusic-innertube.js';
 import { logger } from '../utils/logger.js';
-import { runProcessToBuffer } from '../utils/process-runner.js';
+import {
+  isYoutubeAuthError,
+  runProcessProgressive,
+  runProcessToBuffer,
+  runYtDlpWithCookiePriority,
+} from '../utils/process-runner.js';
+import { type DiskAudioCache, getDefaultDiskAudioCache } from './disk-audio-cache.js';
+import { detectContainerFormat } from './stream-pipeline.js';
 
 // Resultado do carregamento de áudio para reprodução.
 export type PrebufferedAudio =
@@ -10,15 +22,31 @@ export type PrebufferedAudio =
       readonly buffer: Buffer;
     }
   | {
+      readonly mode: 'progressive';
+      readonly container: 'webm' | 'ogg';
+      readonly stream: PassThrough;
+      readonly completedBuffer: Promise<Buffer | undefined>;
+    }
+  | {
       readonly mode: 'direct-url';
       readonly streamUrl: string;
     };
+
+export interface TrackAudioLoadOptions {
+  readonly progressive?: boolean;
+}
 
 export type TrackAudioLoader = (
   track: CompactTrack,
   maxRamBytes: number,
   signal: AbortSignal,
+  options?: TrackAudioLoadOptions,
 ) => Promise<PrebufferedAudio>;
+
+export interface DefaultYtDlpLoaderOptions extends TrackAudioLoadOptions {
+  readonly searchImpl?: typeof searchYoutubeMusic;
+  readonly progressiveRunner?: typeof runProcessProgressive;
+}
 
 interface GuildCacheState {
   readonly entries: Map<string, PrebufferedAudio>;
@@ -29,10 +57,14 @@ interface GuildCacheState {
       readonly controller: AbortController;
     }
   >;
+  readonly pendingCompletedBuffers: Map<string, Promise<Buffer | undefined>>;
+  readonly progressiveControllers: Map<string, AbortController>;
 }
 
 const MAX_RAM_TRACK_DURATION_MS = 15 * 60 * 1000;
 const DURATION_TOLERANCE_SEC = 25;
+const PROGRESSIVE_START_BYTES = 64 * 1024;
+const PROGRESSIVE_HIGH_WATER_MARK = 128 * 1024;
 
 interface SearchAttempt {
   readonly target: string;
@@ -60,19 +92,66 @@ function buildSearchMatchFilter(track: CompactTrack, strictDuration: boolean): s
   return clauses.length > 0 ? clauses.join(' & ') : undefined;
 }
 
+async function resolveLazyTrackViaInnerTube(
+  track: CompactTrack,
+  cleanLocator: string,
+  signal: AbortSignal,
+  searchFn: typeof searchYoutubeMusic,
+): Promise<string | undefined> {
+  try {
+    const songCandidates = await searchFn(cleanLocator, {
+      targetSource: 'ytmusic',
+      songsOnly: true,
+      signal,
+    });
+    const songMatch = selectBestInnerTubeCandidate(
+      songCandidates,
+      track.title,
+      track.durationMs,
+      DURATION_TOLERANCE_SEC,
+      false,
+    );
+    if (songMatch) {
+      return songMatch.locator;
+    }
+
+    const generalCandidates = await searchFn(cleanLocator, {
+      targetSource: 'ytmusic',
+      songsOnly: false,
+      signal,
+    });
+    const generalMatch = selectBestInnerTubeCandidate(
+      generalCandidates,
+      track.title,
+      track.durationMs,
+      DURATION_TOLERANCE_SEC,
+      false,
+    );
+    return generalMatch?.locator;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * Loader padrão que utiliza o yt-dlp para baixar o stream de áudio (priorizando formato 251 WebM/Opus)
- * diretamente para um Buffer em memória RAM, sem tocar no disco/SSD.
- * Para faixas acima de 15 minutos, extrai a URL direta para stream assistido.
+ * Loader padrão que utiliza o yt-dlp (priorizando --no-cookies e formato 251 WebM/Opus),
+ * acelera buscas lazy do Spotify via InnerTube WEB_REMIX e oferece entrega progressiva
+ * (Tee-Stream com 64 KB iniciais) em partidas a frio.
  */
 export async function defaultYtDlpRamLoader(
   track: CompactTrack,
   maxRamBytes: number,
   signal: AbortSignal,
   processRunner = runProcessToBuffer,
+  options: DefaultYtDlpLoaderOptions = {},
 ): Promise<PrebufferedAudio> {
   const { ytdlpPath, ytdlpCookieArgs } = getEnvConfig();
   const isHttp = track.locator.startsWith('http://') || track.locator.startsWith('https://');
+  const useProgressive =
+    options.progressive === true &&
+    track.durationMs <= MAX_RAM_TRACK_DURATION_MS &&
+    (options.progressiveRunner !== undefined || processRunner === runProcessToBuffer);
+  const progressiveRunner = options.progressiveRunner ?? runProcessProgressive;
 
   const fetchTarget = async ({ target, matchFilter }: SearchAttempt): Promise<PrebufferedAudio> => {
     const isMultiSearch = target.startsWith('ytsearch') && !target.startsWith('ytsearch1:');
@@ -83,19 +162,23 @@ export async function defaultYtDlpRamLoader(
 
     // Faixas muito longas (> 15 min) usam URL de stream para evitar alocar dezenas de MB na RAM.
     if (track.durationMs > MAX_RAM_TRACK_DURATION_MS) {
-      const urlBuf = await processRunner(
+      const urlBuf = await runYtDlpWithCookiePriority(
         ytdlpPath,
         [
+          '--ignore-config',
+          '--js-runtimes',
+          'node',
           '-f',
           '251/bestaudio[acodec=opus]/bestaudio',
           '-g',
           ...playlistArgs,
           ...filterArgs,
           '--no-warnings',
-          ...ytdlpCookieArgs,
           target,
         ],
+        ytdlpCookieArgs,
         { signal, timeoutMs: 20_000, maxBytes: 64 * 1024, acceptedExitCodes },
+        processRunner,
       );
       const streamUrl = urlBuf.toString('utf-8').trim().split(/\r?\n/)[0]?.trim();
       if (!streamUrl) {
@@ -104,29 +187,108 @@ export async function defaultYtDlpRamLoader(
       return { mode: 'direct-url', streamUrl };
     }
 
+    const downloadArgs = [
+      '--ignore-config',
+      '-f',
+      '251/250/249/bestaudio[acodec=opus]/bestaudio',
+      '-o',
+      '-',
+      ...playlistArgs,
+      ...filterArgs,
+      '--no-warnings',
+      '--no-part',
+      '--concurrent-fragments',
+      '4',
+      target,
+    ];
+
+    if (useProgressive) {
+      const runProgressiveAttempt = async (extraArgs: readonly string[]) =>
+        progressiveRunner(ytdlpPath, [...extraArgs, ...downloadArgs], {
+          signal,
+          timeoutMs: 45_000,
+          maxBytes: maxRamBytes,
+          acceptedExitCodes,
+          startThresholdBytes: PROGRESSIVE_START_BYTES,
+          highWaterMarkBytes: PROGRESSIVE_HIGH_WATER_MARK,
+          shouldStream: (initialBuf) => {
+            const fmt = detectContainerFormat(initialBuf);
+            return fmt === 'webm' || fmt === 'ogg';
+          },
+        });
+
+      const toAudioResult = (
+        res: Awaited<ReturnType<typeof progressiveRunner>>,
+      ): PrebufferedAudio | undefined => {
+        if (res.kind === 'stream') {
+          const container = detectContainerFormat(res.initialBuffer);
+          if (container === 'webm' || container === 'ogg') {
+            return {
+              mode: 'progressive',
+              container,
+              stream: res.stream,
+              completedBuffer: res.completedBuffer,
+            };
+          }
+          return undefined;
+        }
+        if (res.buffer.length === 0) {
+          throw new Error(`Buffer de áudio vazio retornado para a faixa: ${track.title}`);
+        }
+        return {
+          mode: 'ram',
+          buffer: res.buffer,
+        };
+      };
+
+      // Em partida a frio com URL direta, prioriza ios_producer (sem ad-gate de 4s do tv_samsung).
+      if (target.startsWith('http://') || target.startsWith('https://')) {
+        try {
+          const fastResult = await runProgressiveAttempt([
+            '--no-cookies',
+            '--extractor-args',
+            'youtube:player_client=ios_producer',
+          ]);
+          const fastAudio = toAudioResult(fastResult);
+          if (fastAudio) {
+            return fastAudio;
+          }
+        } catch (err) {
+          if (signal.aborted) {
+            throw err;
+          }
+          // Fallback silencioso para cliente padrão (WebM/Opus 251 com JS runtime node).
+        }
+      }
+
+      let result: Awaited<ReturnType<typeof progressiveRunner>>;
+      try {
+        result = await runProgressiveAttempt(['--no-cookies', '--js-runtimes', 'node']);
+      } catch (err) {
+        if (signal.aborted || ytdlpCookieArgs.length === 0 || !isYoutubeAuthError(err)) {
+          throw err;
+        }
+        result = await runProgressiveAttempt([...ytdlpCookieArgs, '--js-runtimes', 'node']);
+      }
+
+      const progressiveAudio = toAudioResult(result);
+      if (progressiveAudio) {
+        return progressiveAudio;
+      }
+    }
+
     // Baixa os pacotes WebM/Opus (formato 251) diretamente via stdout para a memória RAM.
-    const audioBuffer = await processRunner(
+    const audioBuffer = await runYtDlpWithCookiePriority(
       ytdlpPath,
-      [
-        '-f',
-        '251/250/249/bestaudio[acodec=opus]/bestaudio',
-        '-o',
-        '-',
-        ...playlistArgs,
-        ...filterArgs,
-        '--no-warnings',
-        '--no-part',
-        '--concurrent-fragments',
-        '4',
-        ...ytdlpCookieArgs,
-        target,
-      ],
+      ['--js-runtimes', 'node', ...downloadArgs],
+      ytdlpCookieArgs,
       {
         signal,
         timeoutMs: 45_000,
         maxBytes: maxRamBytes,
         acceptedExitCodes,
       },
+      processRunner,
     );
 
     if (audioBuffer.length === 0) {
@@ -168,10 +330,25 @@ export async function defaultYtDlpRamLoader(
     }
   };
 
+  // Para faixas lazy (ex.: Spotify), tenta resolver o videoId via InnerTube (~700ms) antes de ytsearch5.
+  const activeSearch =
+    options.searchImpl ?? (processRunner === runProcessToBuffer ? searchYoutubeMusic : undefined);
+
   if (isHttp) {
     pushUniqueAttempt({ target: track.locator });
     pushUniqueAttempt({ target: `ytsearch5:${baseQuery}`, matchFilter: strictFilter });
   } else {
+    if (activeSearch && !signal.aborted) {
+      const resolvedUrl = await resolveLazyTrackViaInnerTube(
+        track,
+        cleanLocator,
+        signal,
+        activeSearch,
+      );
+      if (resolvedUrl) {
+        pushUniqueAttempt({ target: resolvedUrl });
+      }
+    }
     pushUniqueAttempt({ target: `ytsearch5:${cleanLocator}`, matchFilter: strictFilter });
   }
 
@@ -200,17 +377,32 @@ export async function defaultYtDlpRamLoader(
 }
 
 /**
- * Gerenciador de pré-buffering 100% em memória RAM para as faixas N (atual) e N+1 (próxima).
- * Evita escrita em SSD/HD e garante transição instantânea sem oscilações de velocidade por rede.
+ * Gerenciador de pré-buffering em memória RAM (faixas N e N+1) integrado ao cache
+ * persistente SLRU em disco e à entrega progressiva em partidas a frio.
  */
 export class PrebufferCache {
   private readonly maxRamBytes: number;
   private readonly loader: TrackAudioLoader;
+  private readonly diskCache?: DiskAudioCache;
   private readonly guilds = new Map<string, GuildCacheState>();
 
-  constructor(maxRamBytes?: number, customLoader?: TrackAudioLoader) {
+  constructor(
+    maxRamBytes?: number,
+    customLoader?: TrackAudioLoader,
+    diskCache?: DiskAudioCache | null,
+  ) {
     this.maxRamBytes = maxRamBytes ?? getEnvConfig().maxRamBufferBytes;
-    this.loader = customLoader ?? defaultYtDlpRamLoader;
+    this.loader =
+      customLoader ??
+      ((track, maxBytes, signal, opts) =>
+        defaultYtDlpRamLoader(track, maxBytes, signal, runProcessToBuffer, opts));
+    if (diskCache === null) {
+      this.diskCache = undefined;
+    } else if (diskCache !== undefined) {
+      this.diskCache = diskCache;
+    } else if (!customLoader) {
+      this.diskCache = getDefaultDiskAudioCache();
+    }
   }
 
   private getGuildState(guildId: string): GuildCacheState {
@@ -219,14 +411,20 @@ export class PrebufferCache {
       state = {
         entries: new Map(),
         inFlight: new Map(),
+        pendingCompletedBuffers: new Map(),
+        progressiveControllers: new Map(),
       };
       this.guilds.set(guildId, state);
     }
     return state;
   }
 
-  // Obtém o áudio da faixa (do cache em RAM, de um download já em andamento ou iniciando novo).
-  public async acquire(guildId: string, track: CompactTrack): Promise<PrebufferedAudio> {
+  // Obtém o áudio da faixa (RAM hit -> in-flight -> Disk SLRU hit -> download/tee-stream).
+  public async acquire(
+    guildId: string,
+    track: CompactTrack,
+    options?: TrackAudioLoadOptions,
+  ): Promise<PrebufferedAudio> {
     const state = this.getGuildState(guildId);
 
     const cached = state.entries.get(track.id);
@@ -239,10 +437,36 @@ export class PrebufferCache {
       return existingFlight.promise;
     }
 
+    if (this.diskCache?.enabled) {
+      const diskBuffer = await this.diskCache.get(track);
+      if (diskBuffer) {
+        const audio: PrebufferedAudio = { mode: 'ram', buffer: diskBuffer };
+        state.entries.set(track.id, audio);
+        return audio;
+      }
+    }
+
     const controller = new AbortController();
-    const promise = this.loader(track, this.maxRamBytes, controller.signal)
+    const promise = this.loader(track, this.maxRamBytes, controller.signal, options)
       .then((result) => {
         state.inFlight.delete(track.id);
+        if (result.mode === 'progressive') {
+          state.progressiveControllers.set(track.id, controller);
+          const completionPromise = result.completedBuffer.then((fullBuffer) => {
+            if (state.progressiveControllers.get(track.id) === controller) {
+              state.progressiveControllers.delete(track.id);
+            }
+            if (state.pendingCompletedBuffers.get(track.id) === completionPromise) {
+              state.pendingCompletedBuffers.delete(track.id);
+            }
+            if (fullBuffer && !controller.signal.aborted && this.guilds.get(guildId) === state) {
+              state.entries.set(track.id, { mode: 'ram', buffer: fullBuffer });
+            }
+            return fullBuffer;
+          });
+          state.pendingCompletedBuffers.set(track.id, completionPromise);
+          return result;
+        }
         state.entries.set(track.id, result);
         return result;
       })
@@ -255,7 +479,29 @@ export class PrebufferCache {
     return promise;
   }
 
-  // Pré-carrega a próxima faixa (N+1) em segundo plano e descarta da RAM quaisquer faixas fora de keepTrackIds.
+  // Persiste ou promove no cache SLRU em disco quando a faixa atinge >= 15% de escuta efetiva.
+  public async notifyTrackQualified(guildId: string, track: CompactTrack): Promise<boolean> {
+    if (!this.diskCache?.enabled) {
+      return false;
+    }
+
+    const state = this.guilds.get(guildId);
+    let buffer: Buffer | undefined;
+
+    const ramEntry = state?.entries.get(track.id);
+    if (ramEntry?.mode === 'ram') {
+      buffer = ramEntry.buffer;
+    } else {
+      const pending = state?.pendingCompletedBuffers.get(track.id);
+      if (pending) {
+        buffer = await pending;
+      }
+    }
+
+    return this.diskCache.recordQualified(track, buffer);
+  }
+
+  // Pré-carrega a próxima faixa (N+1) em segundo plano (download completo em RAM) e limpa faixas antigas.
   public async prefetch(
     guildId: string,
     nextTrack: CompactTrack | undefined,
@@ -267,7 +513,7 @@ export class PrebufferCache {
     }
 
     try {
-      await this.acquire(guildId, nextTrack);
+      await this.acquire(guildId, nextTrack, { progressive: false });
     } catch (err) {
       logger.warn('PrebufferCache', `Falha no pré-carregamento da faixa N+1 (${nextTrack.title})`, {
         error: err instanceof Error ? err.message : String(err),
@@ -294,6 +540,14 @@ export class PrebufferCache {
         state.inFlight.delete(key);
       }
     }
+
+    for (const [key, controller] of state.progressiveControllers.entries()) {
+      if (!allowed.has(key)) {
+        controller.abort();
+        state.progressiveControllers.delete(key);
+        state.pendingCompletedBuffers.delete(key);
+      }
+    }
   }
 
   // Retorna os IDs atualmente armazenados em RAM para um servidor (útil para diagnóstico e testes).
@@ -310,7 +564,12 @@ export class PrebufferCache {
     for (const flight of state.inFlight.values()) {
       flight.controller.abort();
     }
+    for (const controller of state.progressiveControllers.values()) {
+      controller.abort();
+    }
     state.inFlight.clear();
+    state.progressiveControllers.clear();
+    state.pendingCompletedBuffers.clear();
     state.entries.clear();
     this.guilds.delete(guildId);
   }

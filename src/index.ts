@@ -11,6 +11,7 @@ async function bootstrap(): Promise<void> {
     prefix: env.commandPrefix,
     maxQueueSize: env.maxQueueSize,
     maxRamBufferMb: Math.round(env.maxRamBufferBytes / (1024 * 1024)),
+    audioCacheMaxMb: Math.round(env.audioCacheMaxBytes / (1024 * 1024)),
     spotifyMode: env.spotifyHasCredentials ? 'hybrid-api+embed' : 'hybrid-embed-fallback',
     ytdlpPath: env.ytdlpPath,
     ffmpegPath: env.ffmpegPath,
@@ -30,7 +31,10 @@ async function bootstrap(): Promise<void> {
   const client = createDiscordClient();
 
   const shutdown = (signal: string): void => {
-    logger.info('Bootstrap', `Sinal ${signal} recebido; encerrando sessões de voz e liberando RAM...`);
+    logger.info(
+      'Bootstrap',
+      `Sinal ${signal} recebido; encerrando sessões de voz e liberando RAM...`,
+    );
     destroyAllGuildSessions();
     void client.destroy();
     process.exit(0);
@@ -46,4 +50,3 @@ bootstrap().catch((err) => {
   logger.error('Bootstrap', 'Erro fatal ao inicializar o bot', err);
   process.exit(1);
 });
-

@@ -1,3 +1,4 @@
+import { type DiskCacheStats, getDefaultDiskAudioCache } from '../../audio/disk-audio-cache.js';
 import { defaultGuildAutoplayStore } from '../../config/guild-settings.js';
 import { getGuildSession, getOrCreateGuildSession } from '../../queue/guild-session.js';
 import {
@@ -308,7 +309,7 @@ export async function handleBlacklistCommand(ctx: CommandContext): Promise<void>
   );
 }
 
-// Formata o resumo das configurações persistentes do servidor (Autoplay e blacklist).
+// Formata o resumo das configurações persistentes do servidor (Autoplay, blacklist e cache SLRU).
 export function buildGuildConfigReport(state: {
   readonly autoplay: boolean;
   readonly blacklist: readonly AutoplayBlacklistCategory[];
@@ -317,6 +318,7 @@ export function buildGuildConfigReport(state: {
   readonly nowPlayingTitle?: string;
   readonly primeSeedLabel?: string;
   readonly qualifiedSeedCount?: number;
+  readonly diskCacheStats?: DiskCacheStats;
 }): string {
   const autoplayText = state.autoplay ? '**Ativado** (`enable`)' : '**Desativado** (`disable`)';
   const blacklistText =
@@ -329,6 +331,18 @@ export function buildGuildConfigReport(state: {
     `• **Autoplay:** ${autoplayText}`,
     `• **Blacklist do Autoplay:** ${blacklistText}`,
   ];
+
+  if (state.diskCacheStats) {
+    if (state.diskCacheStats.enabled) {
+      const usedMb = (state.diskCacheStats.usedBytes / (1024 * 1024)).toFixed(1);
+      const maxMb = Math.round(state.diskCacheStats.maxBytes / (1024 * 1024));
+      lines.push(
+        `• **Cache em Disco (SLRU):** \`${usedMb} / ${maxMb} MB\` (\`${state.diskCacheStats.trackCount}\` faixa(s) | \`${state.diskCacheStats.protectedCount}\` protegida(s))`,
+      );
+    } else {
+      lines.push('• **Cache em Disco (SLRU):** Desativado (`0 MB`)');
+    }
+  }
 
   if (state.autoplay && state.primeSeedLabel) {
     const seedCount = state.qualifiedSeedCount ?? 1;
@@ -346,7 +360,7 @@ export function buildGuildConfigReport(state: {
   return lines.join('\n');
 }
 
-// Exibe o status de Autoplay e blacklist configurados no servidor.
+// Exibe o status de Autoplay, blacklist e cache em disco configurados no servidor.
 export async function handleConfigCommand(ctx: CommandContext): Promise<void> {
   const session = getGuildSession(ctx.guildId);
   const autoplay = session ? session.autoplay : defaultGuildAutoplayStore.getAutoplay(ctx.guildId);
@@ -364,6 +378,7 @@ export async function handleConfigCommand(ctx: CommandContext): Promise<void> {
       nowPlayingTitle: session?.nowPlaying?.title,
       primeSeedLabel: primeSeed ? `${primeSeed.title} — *${primeSeed.artist}*` : undefined,
       qualifiedSeedCount: session?.autoplaySeeds.length,
+      diskCacheStats: getDefaultDiskAudioCache().getStats(),
     }),
   );
 }

@@ -13,8 +13,23 @@ describe('parseEnvConfig', () => {
     expect(config.commandPrefix).toBe('!');
     expect(config.maxQueueSize).toBe(25_000);
     expect(config.maxRamBufferBytes).toBe(25 * 1024 * 1024);
+    expect(config.audioCacheMaxBytes).toBe(512 * 1024 * 1024);
     expect(config.spotifyHasCredentials).toBe(false);
     expect(Array.isArray(config.ytdlpCookieArgs)).toBe(true);
+  });
+
+  it('valida AUDIO_CACHE_MAX_MB nas opções 0, 256, 512 e 1024 com fallback para 512', () => {
+    const base = { DISCORD_TOKEN: 'tok', DISCORD_CLIENT_ID: '123' };
+    expect(parseEnvConfig({ ...base, AUDIO_CACHE_MAX_MB: '0' }).audioCacheMaxBytes).toBe(0);
+    expect(parseEnvConfig({ ...base, AUDIO_CACHE_MAX_MB: '256' }).audioCacheMaxBytes).toBe(
+      256 * 1024 * 1024,
+    );
+    expect(parseEnvConfig({ ...base, AUDIO_CACHE_MAX_MB: '1024' }).audioCacheMaxBytes).toBe(
+      1024 * 1024 * 1024,
+    );
+    expect(parseEnvConfig({ ...base, AUDIO_CACHE_MAX_MB: '777' }).audioCacheMaxBytes).toBe(
+      512 * 1024 * 1024,
+    );
   });
 
   it('ativa modo credenciado do Spotify apenas quando clientId e clientSecret estão presentes', () => {
@@ -45,4 +60,3 @@ describe('parseEnvConfig', () => {
     ).toThrow('DISCORD_CLIENT_ID');
   });
 });
-

@@ -1,4 +1,8 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { DiskAudioCache } from '../../src/audio/disk-audio-cache.js';
 import { PrebufferCache } from '../../src/audio/prebuffer-cache.js';
 import { detectContainerFormat } from '../../src/audio/stream-pipeline.js';
 import type { CompactTrack } from '../../src/queue/track.js';
@@ -65,5 +69,36 @@ describe('PrebufferCache (Retenção N e N+1 em RAM e Deduplicação)', () => {
     expect(detectContainerFormat(oggHeader)).toBe('ogg');
     expect(detectContainerFormat(mp4Header)).toBe('unknown');
   });
-});
 
+  it('persiste no cache SLRU apenas após qualificação >= 15% e atende leituras futuras direto do disco', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'bot-discord-prebuf-'));
+    try {
+      const diskCache = new DiskAudioCache({ cacheDir: dir, maxBytes: 1024 * 1024 });
+      const fakeWebmBuffer = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x10, 0x20, 0x30, 0x40]);
+      const loader = vi.fn(async () => ({ mode: 'ram' as const, buffer: fakeWebmBuffer }));
+
+      const cache = new PrebufferCache(25 * 1024 * 1024, loader, diskCache);
+      const track = createTrack('yt_disk_hit');
+
+      // 1ª execução: cache miss -> baixa via loader.
+      await cache.acquire('guild_1', track);
+      expect(loader).toHaveBeenCalledTimes(1);
+      expect(diskCache.getStats().trackCount).toBe(0);
+
+      // Qualificação (>= 15%): grava no disco em Probation.
+      expect(await cache.notifyTrackQualified('guild_1', track)).toBe(true);
+      expect(diskCache.getStats().trackCount).toBe(1);
+
+      // Limpa RAM da guild; próxima leitura deve vir do disco sem acionar loader.
+      cache.clearGuild('guild_1');
+      const fromDisk = await cache.acquire('guild_1', track);
+      expect(loader).toHaveBeenCalledTimes(1);
+      expect(fromDisk.mode).toBe('ram');
+      if (fromDisk.mode === 'ram') {
+        expect(fromDisk.buffer.equals(fakeWebmBuffer)).toBe(true);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

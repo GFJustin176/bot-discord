@@ -126,12 +126,41 @@ describe('parsePrefixMessage & normalizeCommandAlias', () => {
       blacklist: ['slowed', 'speed_up_intensificado'],
       primeSeedLabel: 'Kenny G — *Matuê*',
       qualifiedSeedCount: 4,
+      diskCacheStats: {
+        enabled: true,
+        usedBytes: 128 * 1024 * 1024,
+        maxBytes: 512 * 1024 * 1024,
+        trackCount: 40,
+        protectedCount: 28,
+        probationCount: 12,
+        hits: 10,
+        misses: 5,
+      },
     });
     expect(activeReport).toContain('Ativado');
     expect(activeReport).toContain('slowed');
     expect(activeReport).toContain('speed_up_intensificado');
     expect(activeReport).toContain('★ Kenny G');
     expect(activeReport).toContain('4/12');
+    expect(activeReport).toContain('128.0 / 512 MB');
+    expect(activeReport).toContain('40');
+    expect(activeReport).toContain('28');
+
+    const disabledCacheReport = buildGuildConfigReport({
+      autoplay: false,
+      blacklist: [],
+      diskCacheStats: {
+        enabled: false,
+        usedBytes: 0,
+        maxBytes: 0,
+        trackCount: 0,
+        protectedCount: 0,
+        probationCount: 0,
+        hits: 0,
+        misses: 0,
+      },
+    });
+    expect(disabledCacheReport).toContain('Desativado (`0 MB`)');
 
     const helpText = formatCommandsHelp('!');
     for (const cmd of slashNames) {
