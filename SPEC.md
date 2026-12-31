@@ -222,6 +222,24 @@ export class TrackQueue {
     2. Realiza a busca pela **versão normal (original)** da mesma música via `resolveSingleYoutubeTrack("<artista> - <título limpo>", targetSource, 'Autoplay')` (que filtra variantes `slowed`/`sped up`).
     3. Caso a versão normal seja encontrada e ainda não conste no histórico/fila (`seenIds`/`seenKeys`), ela é adicionada à fila no lugar da versão bloqueada.
 
+## Feature Spec: Baixa Latência de Partida (`/play` / `/skipto`) e Cache Persistente SLRU
+
+Para reduzir o tempo até o primeiro áudio na 1ª faixa da sessão e no comando `/skipto` preservando a estabilidade anti-jitter, o pipeline de extração e reprodução opera em 4 camadas complementares:
+
+1. **Cache Persistente `SLRU` em Disco (`src/audio/disk-audio-cache.ts`):**
+   - Controlado por `AUDIO_CACHE_MAX_MB` (valores permitidos: `0 | 256 | 512 | 1024`, padrão `512` MB; `0` desativa).
+   - Armazena arquivos WebM/Opus e Ogg/Opus em `data/audio-cache/` com índice JSON atômico (`data/audio-cache/index.json` gravado via arquivo temporário + `rename`, sem dependências externas).
+   - Segmentação **SLRU** com `20%` em *Probation* (faixas recém-qualificadas) e `80%` em *Protected* (faixas mais ouvidas, promovidas após re-acesso/qualificação). Evicção LRU remove arquivos antigos do disco quando o teto em bytes é atingido.
+   - **Anti-poluição:** uma faixa recém-baixada só é gravada/promovida no cache em disco ao atingir `>= 15%` de escuta efetiva na `GuildSession`. Em *cache hit*, o áudio é lido do disco para RAM em `< 15 ms` com demux direto sem `ffmpeg`.
+   - O uso atual (`X / Y MB`, total de faixas e faixas protegidas) é exibido em `/config` (`!status`).
+2. **Busca Textual e Resolução *Lazy* via InnerTube `WEB_REMIX` (`src/resolvers/ytmusic-innertube.ts`):**
+   - Estende o cliente InnerTube com `POST https://music.youtube.com/youtubei/v1/search` (`WEB_REMIX`, filtro `Songs` com fallback para busca geral) para buscas textuais (`/play <texto>`) e resolução *lazy* de faixas Spotify (`sp_...`), respeitando `buildVariantMatchRules` e tolerância de duração `±25s`, mantendo fallback automático para `yt-dlp`.
+3. ***Progressive RAM Tee-Stream* e Fast-Path `ios_producer` (`src/audio/prebuffer-cache.ts` + `src/audio/stream-pipeline.ts`):**
+   - Em partida a frio (1ª música da sessão ou `/skipto` sem *hit* em RAM nem no disco), prioriza `--ignore-config --extractor-args youtube:player_client=ios_producer` (sem *ad-gate* de 4s do `tv_samsung`, entregando áudio em ~2,5–3,6s), com fallback automático para cliente padrão (`WebM/Opus 251` em `PassThrough` com limiar de `64 KB` e `highWaterMark: 128 KB`).
+   - O pré-carregamento em background da faixa $N+1$ mantém o cliente padrão (`251` WebM/Opus nativo, zero `ffmpeg`) com download completo em RAM para transição instantânea.
+4. **Prioridade Inteligente de Cookies e Isolamento de Config no `yt-dlp`:**
+   - Invocações do `yt-dlp` executam com `--ignore-config --no-cookies` primeiro (impedindo interferência de `yt-dlp.conf` global), recorrendo a `cookies.txt` (`ytdlpCookieArgs`) apenas quando o YouTube retorna erro explícito de autenticação, verificação de bot ou restrição de idade.
+
 ## Testing Strategy
 
 - **Framework:** `vitest` (execução rápida compatível com ESM e TypeScript nativo).
