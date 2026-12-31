@@ -315,6 +315,8 @@ export function buildGuildConfigReport(state: {
   readonly loopMode?: LoopMode;
   readonly queueSize?: number;
   readonly nowPlayingTitle?: string;
+  readonly primeSeedLabel?: string;
+  readonly qualifiedSeedCount?: number;
 }): string {
   const autoplayText = state.autoplay ? '**Ativado** (`enable`)' : '**Desativado** (`disable`)';
   const blacklistText =
@@ -327,6 +329,13 @@ export function buildGuildConfigReport(state: {
     `• **Autoplay:** ${autoplayText}`,
     `• **Blacklist do Autoplay:** ${blacklistText}`,
   ];
+
+  if (state.autoplay && state.primeSeedLabel) {
+    const seedCount = state.qualifiedSeedCount ?? 1;
+    lines.push(
+      `• **Sementes do Autoplay:** ★ ${state.primeSeedLabel} (\`${seedCount}/12\` qualificadas)`,
+    );
+  }
 
   if (state.nowPlayingTitle) {
     lines.push(
@@ -344,6 +353,7 @@ export async function handleConfigCommand(ctx: CommandContext): Promise<void> {
   const blacklist = session
     ? session.blacklist
     : defaultGuildAutoplayStore.getAutoplayBlacklist(ctx.guildId);
+  const primeSeed = session?.primeSeed;
 
   await ctx.reply(
     buildGuildConfigReport({
@@ -352,6 +362,8 @@ export async function handleConfigCommand(ctx: CommandContext): Promise<void> {
       loopMode: session?.queue.loopMode,
       queueSize: session?.queue.size,
       nowPlayingTitle: session?.nowPlaying?.title,
+      primeSeedLabel: primeSeed ? `${primeSeed.title} — *${primeSeed.artist}*` : undefined,
+      qualifiedSeedCount: session?.autoplaySeeds.length,
     }),
   );
 }

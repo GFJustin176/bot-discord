@@ -38,6 +38,8 @@ export type AutoplayRecommendationFn = (
 const MAX_AUTOPLAY_HISTORY = 500;
 const AUTOPLAY_LEAD_TIME_MS = 20_000;
 const MAX_RECENT_ARTISTS = 3;
+const MAX_AUTOPLAY_SEEDS = 12;
+const SEED_QUALIFICATION_RATIO = 0.15;
 
 /**
  * Orquestrador de reprodução por servidor Discord (Guild).
@@ -61,9 +63,14 @@ export class GuildSession {
   private autoplayAbortController?: AbortController;
   private autoplayInFlight?: Promise<CompactTrack[]>;
   private autoplayTimer?: ReturnType<typeof setTimeout>;
+  private seedQualificationTimer?: ReturnType<typeof setTimeout>;
   private trackElapsedBeforePauseMs = 0;
   private trackResumedAtMs?: number;
   private trackPaused = false;
+  private primeSeedTrack?: CompactTrack;
+  private seedTracks: CompactTrack[] = [];
+  private readonly qualifiedSeedIds = new Set<string>();
+  private readonly playedInThreadIds = new Set<string>();
   private readonly historyIds = new Set<string>();
   private readonly historyKeys = new Set<string>();
   private readonly historyOrder: Array<{ readonly id: string; readonly key: string }> = [];
@@ -143,6 +150,16 @@ export class GuildSession {
     return Array.from(this.autoplayBlacklist);
   }
 
+  // Semente-âncora imutável que preserva o estilo original da sessão de Autoplay.
+  public get primeSeed(): CompactTrack | undefined {
+    return this.primeSeedTrack;
+  }
+
+  // Janela deslizante de até 12 sementes qualificadas por tempo efetivo de escuta (>= 15%).
+  public get autoplaySeeds(): readonly CompactTrack[] {
+    return this.seedTracks;
+  }
+
   // Atualiza e persiste as categorias bloqueadas exclusivamente para o Autoplay do servidor.
   public updateBlacklist(
     action: 'add' | 'remove' | 'toggle' | 'clear',
@@ -201,6 +218,83 @@ export class GuildSession {
     }
   }
 
+  private clearSeedQualificationTimer(): void {
+    if (this.seedQualificationTimer) {
+      clearTimeout(this.seedQualificationTimer);
+      this.seedQualificationTimer = undefined;
+    }
+  }
+
+  private resetAutoplaySeeds(initialTrack?: CompactTrack): void {
+    this.clearSeedQualificationTimer();
+    this.seedTracks = [];
+    this.qualifiedSeedIds.clear();
+    this.playedInThreadIds.clear();
+    this.primeSeedTrack = initialTrack;
+    if (initialTrack) {
+      this.seedTracks.push(initialTrack);
+      this.qualifiedSeedIds.add(initialTrack.id);
+    }
+  }
+
+  // Adiciona faixa qualificada à janela multi-semente (máx. 12), sem jamais evictar primeSeedTrack.
+  private qualifyTrackForSeed(track: CompactTrack): void {
+    if (!this.primeSeedTrack || this.seedTracks.length === 0) {
+      this.resetAutoplaySeeds(track);
+      return;
+    }
+
+    this.qualifiedSeedIds.add(track.id);
+    this.seedTracks = this.seedTracks.filter((item) => item.id !== track.id);
+    this.seedTracks.push(track);
+
+    while (this.seedTracks.length > MAX_AUTOPLAY_SEEDS) {
+      const evictIndex = this.seedTracks.findIndex((item) => item.id !== this.primeSeedTrack?.id);
+      if (evictIndex === -1) {
+        break;
+      }
+      const [removed] = this.seedTracks.splice(evictIndex, 1);
+      if (removed) {
+        this.qualifiedSeedIds.delete(removed.id);
+      }
+    }
+  }
+
+  private checkCurrentTrackSeedQualification(): void {
+    const track = this.currentTrack;
+    if (!track || track.durationMs <= 0 || this.qualifiedSeedIds.has(track.id)) {
+      return;
+    }
+    if (this.getCurrentTrackElapsedMs() >= track.durationMs * SEED_QUALIFICATION_RATIO) {
+      this.qualifyTrackForSeed(track);
+    }
+  }
+
+  private scheduleSeedQualification(track: CompactTrack): void {
+    this.clearSeedQualificationTimer();
+    if (this.destroyed || this.trackPaused || track.durationMs <= 0) {
+      return;
+    }
+    if (this.qualifiedSeedIds.has(track.id)) {
+      return;
+    }
+
+    const requiredMs = Math.ceil(track.durationMs * SEED_QUALIFICATION_RATIO);
+    const remainingMs = Math.max(0, requiredMs - this.getCurrentTrackElapsedMs());
+    if (remainingMs === 0) {
+      this.qualifyTrackForSeed(track);
+      return;
+    }
+
+    this.seedQualificationTimer = setTimeout(() => {
+      this.seedQualificationTimer = undefined;
+      if (!this.destroyed && !this.trackPaused && this.currentTrack?.id === track.id) {
+        this.qualifyTrackForSeed(track);
+      }
+    }, remainingMs);
+    this.seedQualificationTimer.unref?.();
+  }
+
   private getCurrentTrackElapsedMs(): number {
     if (!this.currentTrack) {
       return 0;
@@ -257,6 +351,7 @@ export class GuildSession {
         void this.maybeFillAutoplay(seedTrack);
       }
     }, delayMs);
+    this.autoplayTimer.unref?.();
   }
 
   private recordHistory(track: CompactTrack): void {
@@ -304,15 +399,39 @@ export class GuildSession {
     const controller = new AbortController();
     this.autoplayAbortController = controller;
 
-    const task = this.autoplayFetcher(seedTrack, {
-      limit: 1,
-      excludeIds: new Set(this.historyIds),
-      excludeKeys: new Set(this.historyKeys),
-      excludeArtists: new Set(this.recentArtists),
-      blacklist: this.blacklist,
-      signal: controller.signal,
-    })
-      .then(async (recommendations) => {
+    const runFetch = async (includeThreadIds: boolean): Promise<CompactTrack[]> => {
+      const excludeIds = new Set(this.historyIds);
+      if (includeThreadIds) {
+        for (const id of this.playedInThreadIds) {
+          excludeIds.add(id);
+        }
+      }
+      return this.autoplayFetcher(seedTrack, {
+        limit: 1,
+        primeSeedTrack: this.primeSeedTrack,
+        seedTracks: [...this.seedTracks],
+        currentAlbumId: seedTrack.albumId,
+        excludeIds,
+        excludeKeys: new Set(this.historyKeys),
+        excludeArtists: new Set(this.recentArtists),
+        blacklist: this.blacklist,
+        signal: controller.signal,
+      });
+    };
+
+    const task = runFetch(true)
+      .then(async (initialRecommendations) => {
+        let recommendations = initialRecommendations;
+        if (
+          recommendations.length === 0 &&
+          !controller.signal.aborted &&
+          this.playedInThreadIds.size > 0
+        ) {
+          // Recuperação de exaustão equivalente ao evolveSeedTracks do Rythm.
+          this.playedInThreadIds.clear();
+          recommendations = await runFetch(false);
+        }
+
         if (
           controller.signal.aborted ||
           !this.canTriggerAutoplay() ||
@@ -322,6 +441,7 @@ export class GuildSession {
         }
 
         for (const item of recommendations) {
+          this.playedInThreadIds.add(item.id);
           this.recordHistory(item);
         }
 
@@ -377,6 +497,11 @@ export class GuildSession {
     if (isManualBatch) {
       this.clearAutoplayTimer();
       this.autoplayAbortController?.abort();
+      this.playedInThreadIds.clear();
+      // Redefine a semente-âncora apenas quando a sessão estava ociosa; com fila ativa preserva a âncora atual.
+      if (!this.currentTrack && this.queue.size === 0) {
+        this.resetAutoplaySeeds(tracks[0]);
+      }
     }
 
     for (const track of tracks) {
@@ -475,6 +600,8 @@ export class GuildSession {
 
     try {
       while (!this.destroyed) {
+        this.checkCurrentTrackSeedQualification();
+        this.clearSeedQualificationTimer();
         this.clearAutoplayTimer();
         this.trackAbortController?.abort();
 
@@ -534,6 +661,11 @@ export class GuildSession {
           this.lastPlayedTrack = nextTrack;
           this.recordHistory(nextTrack);
           this.recordRecentArtist(nextTrack);
+          if (this.seedTracks.length === 0) {
+            this.resetAutoplaySeeds(nextTrack);
+          } else {
+            this.scheduleSeedQualification(nextTrack);
+          }
 
           // Com a faixa N já tocando na RAM, dispara em background o pré-carregamento da faixa N+1.
           this.triggerNextTrackPrefetch();
@@ -626,6 +758,7 @@ export class GuildSession {
       this.trackResumedAtMs = undefined;
       this.trackPaused = true;
       this.clearAutoplayTimer();
+      this.clearSeedQualificationTimer();
     }
     return paused;
   }
@@ -636,8 +769,11 @@ export class GuildSession {
     if ((resumed || this.customPlayResource !== undefined) && this.trackPaused) {
       this.trackPaused = false;
       this.trackResumedAtMs = Date.now();
-      if (this.currentTrack && this.canTriggerAutoplay()) {
-        this.scheduleAutoplayForTrack(this.currentTrack);
+      if (this.currentTrack) {
+        this.scheduleSeedQualification(this.currentTrack);
+        if (this.canTriggerAutoplay()) {
+          this.scheduleAutoplayForTrack(this.currentTrack);
+        }
       }
     }
     return resumed;
@@ -646,12 +782,14 @@ export class GuildSession {
   // Limpa a fila e cancela ingestões de playlists em andamento sem parar a faixa atual.
   public clearQueue(): void {
     this.clearAutoplayTimer();
+    this.clearSeedQualificationTimer();
     this.ingestAbortController?.abort();
     this.autoplayAbortController?.abort();
     this.queue.clear();
     if (this.currentTrack) {
       this.prebufferCache.retainOnly(this.guildId, [this.currentTrack.id]);
     } else {
+      this.resetAutoplaySeeds();
       this.prebufferCache.clearGuild(this.guildId);
     }
   }
@@ -660,6 +798,7 @@ export class GuildSession {
   public stopAndDisconnect(): void {
     this.destroyed = true;
     this.clearAutoplayTimer();
+    this.resetAutoplaySeeds();
     this.ingestAbortController?.abort();
     this.autoplayAbortController?.abort();
     this.trackAbortController?.abort();

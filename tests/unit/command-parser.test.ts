@@ -124,10 +124,14 @@ describe('parsePrefixMessage & normalizeCommandAlias', () => {
     const activeReport = buildGuildConfigReport({
       autoplay: true,
       blacklist: ['slowed', 'speed_up_intensificado'],
+      primeSeedLabel: 'Kenny G — *Matuê*',
+      qualifiedSeedCount: 4,
     });
     expect(activeReport).toContain('Ativado');
     expect(activeReport).toContain('slowed');
     expect(activeReport).toContain('speed_up_intensificado');
+    expect(activeReport).toContain('★ Kenny G');
+    expect(activeReport).toContain('4/12');
 
     const helpText = formatCommandsHelp('!');
     for (const cmd of slashNames) {

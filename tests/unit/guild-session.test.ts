@@ -436,10 +436,85 @@ describe('GuildSession (Orquestração de Fila, Pré-Buffer N/N+1 e Permanência
       // Reinicialização preserva blacklist configurada para o servidor.
       session1.stopAndDisconnect();
       const store2 = createGuildAutoplayStore(settingsFile);
-      const session2 = new GuildSession('guild_bl', 25_000, cache, vi.fn(), autoplaySpy, store2);
-      expect(session2.blacklist).toEqual(['slowed', 'speed_up_intensificado']);
+      const sessionAfterRestart = new GuildSession(
+        'guild_bl',
+        25_000,
+        cache,
+        vi.fn(),
+        autoplaySpy,
+        store2,
+      );
+      expect(sessionAfterRestart.blacklist).toEqual(['slowed', 'speed_up_intensificado']);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('qualifica sementes apenas após 15% de escuta efetiva e preserva primeSeedTrack ao rotacionar > 12 sementes', async () => {
+    vi.useFakeTimers();
+    try {
+      const cache = new PrebufferCache(25 * 1024 * 1024, async () => ({
+        mode: 'ram',
+        buffer: Buffer.from([0x1a, 0x45, 0xdf, 0xa3]),
+      }));
+      const autoplaySpy = vi.fn(async () => [{ ...makeTrack('ap_out'), requestedBy: 'Autoplay' }]);
+      const session = new GuildSession(
+        'guild_rythm_seeds',
+        25_000,
+        cache,
+        vi.fn(),
+        autoplaySpy,
+        createMemoryAutoplayStore(),
+      );
+      session.setAutoplay(true);
+
+      // 1ª faixa define primeSeedTrack imediatamente.
+      const prime = { ...makeTrack('seed_prime'), durationMs: 100_000 };
+      const skippedEarly = { ...makeTrack('skip_early'), durationMs: 100_000 };
+      const qualified = { ...makeTrack('qual_ok'), durationMs: 100_000 };
+
+      await session.enqueueAndPlay([prime, skippedEarly, qualified]);
+      expect(session.primeSeed?.id).toBe('seed_prime');
+      expect(session.autoplaySeeds.map((t) => t.id)).toEqual(['seed_prime']);
+
+      // Avança para skip_early e pula com apenas 5s (< 15% de 100s): NÃO entra em seedTracks.
+      await session.skip();
+      expect(session.nowPlaying?.id).toBe('skip_early');
+      await vi.advanceTimersByTimeAsync(5_000);
+      await session.skip();
+      expect(session.autoplaySeeds.map((t) => t.id)).toEqual(['seed_prime']);
+
+      // Na faixa qual_ok, pausa após 10s e permanece pausada 20s (não deve qualificar enquanto pausada).
+      expect(session.nowPlaying?.id).toBe('qual_ok');
+      await vi.advanceTimersByTimeAsync(10_000);
+      session.pause();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(session.autoplaySeeds.map((t) => t.id)).toEqual(['seed_prime']);
+
+      // Retoma e completa 15s efetivos: agora qualifica e entra em seedTracks.
+      session.resume();
+      await vi.advanceTimersByTimeAsync(5_200);
+      expect(session.autoplaySeeds.map((t) => t.id)).toEqual(['seed_prime', 'qual_ok']);
+
+      // Enfileira mais 12 faixas e ouve >= 15% de cada uma: janela trava em 12 e mantém seed_prime!
+      const extraTracks = Array.from({ length: 12 }, (_, idx) => ({
+        ...makeTrack(`extra_${idx + 1}`),
+        durationMs: 100_000,
+      }));
+      await session.enqueueAndPlay(extraTracks);
+
+      for (let i = 0; i < extraTracks.length; i += 1) {
+        await session.skip();
+        await vi.advanceTimersByTimeAsync(16_000);
+      }
+
+      expect(session.primeSeed?.id).toBe('seed_prime');
+      expect(session.autoplaySeeds).toHaveLength(12);
+      expect(session.autoplaySeeds[0]?.id).toBe('seed_prime');
+      expect(session.autoplaySeeds.some((t) => t.id === 'qual_ok')).toBe(false);
+      expect(session.autoplaySeeds.some((t) => t.id === 'extra_12')).toBe(true);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });
