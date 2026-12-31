@@ -2,10 +2,16 @@ import { describe, expect, it, vi } from 'vitest';
 import type { CompactTrack } from '../../src/queue/track.js';
 import {
   buildTrackDedupeKey,
+  computeDurationScore,
+  computeEngagementScore,
   extractPrimaryArtistKey,
   extractVideoIdFromTrack,
   fetchAutoplayRecommendations,
 } from '../../src/resolvers/autoplay-resolver.js';
+import type {
+  InnerTubeRadioItem,
+  InnerTubeRadioResult,
+} from '../../src/resolvers/ytmusic-innertube.js';
 
 function makeYoutubeTrack(videoId: string, title: string, artist = 'Artista'): CompactTrack {
   return {
@@ -322,5 +328,159 @@ describe('autoplay-resolver (YouTube Radio Mix & Deduplicação)', () => {
       mixLineStreamFactory: () => singleArtistMix(),
     });
     expect(fallback.map((t) => t.id)).toEqual(['yt_m1']);
+  });
+
+  it('ranqueia por co-ocorrência multi-semente (Jaccard), Wilson Score, duração e supressão de mesmo álbum via InnerTube', async () => {
+    const makeRadioItem = (
+      id: string,
+      title: string,
+      artist: string,
+      rank: number,
+      opts?: { views?: number; likes?: number; durationMs?: number; albumId?: string },
+    ): InnerTubeRadioItem => ({
+      track: {
+        id: `ytm_${id}`,
+        source: 'ytmusic',
+        title,
+        artist,
+        durationMs: opts?.durationMs ?? 195_000,
+        locator: `https://music.youtube.com/watch?v=${id}`,
+        webpageUrl: `https://music.youtube.com/watch?v=${id}`,
+        requestedBy: 'Autoplay',
+        albumId: opts?.albumId,
+      },
+      artists: [artist],
+      albumId: opts?.albumId,
+      views: opts?.views,
+      likes: opts?.likes,
+      rank,
+    });
+
+    const primeSeed = {
+      ...makeYoutubeTrack('prime1', 'Kenny G', 'Matuê'),
+      source: 'ytmusic' as const,
+      id: 'ytm_prime1',
+    };
+    const recentSeed = {
+      ...makeYoutubeTrack('recent1', 'Novo Balanço', 'VEIGH'),
+      source: 'ytmusic' as const,
+      id: 'ytm_recent1',
+      albumId: 'MPREb_same_album',
+    };
+
+    const radioFetcher = vi.fn(async (videoId: string): Promise<InnerTubeRadioResult> => {
+      if (videoId === 'prime1') {
+        return {
+          genreChips: [],
+          items: [
+            makeRadioItem('reup1', 'Reupload Amador', 'Artist Z', 0, { views: 40, likes: 1 }),
+            makeRadioItem('shared_hit', 'F* F* M*', 'Filipe Ret', 2, {
+              views: 240_000_000,
+              likes: 1_300_000,
+              albumId: 'MPREb_ret',
+            }),
+          ],
+        };
+      }
+      return {
+        genreChips: [],
+        items: [
+          makeRadioItem('same_alb', 'Outra do Mesmo Álbum', 'Kayblack', 0, {
+            views: 90_000_000,
+            likes: 800_000,
+            albumId: 'MPREb_same_album',
+          }),
+          makeRadioItem('shared_hit', 'F* F* M*', 'Filipe Ret', 1, {
+            views: 240_000_000,
+            likes: 1_300_000,
+            albumId: 'MPREb_ret',
+          }),
+          makeRadioItem('too_long', 'Compilation 1 Hour', 'DJ Mix', 3, {
+            views: 5_000_000,
+            likes: 50_000,
+            durationMs: 3_600_000,
+          }),
+        ],
+      };
+    });
+
+    const results = await fetchAutoplayRecommendations(recentSeed, {
+      limit: 2,
+      primeSeedTrack: primeSeed,
+      seedTracks: [primeSeed, recentSeed],
+      currentAlbumId: 'MPREb_same_album',
+      radioFetcher,
+    });
+
+    expect(results[0]?.id).toBe('ytm_shared_hit');
+    expect(results[1]?.id).not.toBe('ytm_same_alb');
+    expect(computeEngagementScore(240_000_000, 1_300_000)).toBeGreaterThan(
+      computeEngagementScore(40, 1),
+    );
+    expect(computeDurationScore(195_000, 200_000)).toBeGreaterThan(
+      computeDurationScore(3_600_000, 200_000),
+    );
+  });
+
+  it('usa o chip de subgênero da primeSeed quando há menos de 3 sementes e faz fallback para yt-dlp em caso de erro', async () => {
+    const seed = makeYoutubeTrack('solo1', 'Kenny G', 'Matuê');
+    const fetchedPlaylists: string[] = [];
+
+    const radioFetcher = vi.fn(
+      async (_videoId: string, opts?: { playlistId?: string }): Promise<InnerTubeRadioResult> => {
+        const pl = opts?.playlistId ?? 'RDAMVMsolo1';
+        fetchedPlaylists.push(pl);
+        if (pl === 'RDATG_trap') {
+          return {
+            genreChips: [],
+            items: [
+              {
+                track: makeYoutubeTrack('trap_overlap', 'Faixa Trap', 'Filipe Ret'),
+                artists: ['Filipe Ret'],
+                views: 50_000_000,
+                likes: 400_000,
+                rank: 0,
+              },
+            ],
+          };
+        }
+        return {
+          genreChips: [{ label: 'Brazilian hip-hop', playlistId: 'RDATG_trap', params: 'g1' }],
+          items: [
+            {
+              track: makeYoutubeTrack('solo_only', 'Pop Aleatório', 'Pop Star'),
+              artists: ['Pop Star'],
+              views: 5_000_000,
+              likes: 10_000,
+              rank: 0,
+            },
+            {
+              track: makeYoutubeTrack('trap_overlap', 'Faixa Trap', 'Filipe Ret'),
+              artists: ['Filipe Ret'],
+              views: 50_000_000,
+              likes: 400_000,
+              rank: 2,
+            },
+          ],
+        };
+      },
+    );
+
+    const results = await fetchAutoplayRecommendations(seed, { limit: 1, radioFetcher });
+    expect(fetchedPlaylists).toEqual(['RDAMVMsolo1', 'RDATG_trap']);
+    expect(results[0]?.id).toBe('yt_trap_overlap');
+
+    // Quando o InnerTube falha, recorre automaticamente ao stream fallback (yt-dlp).
+    async function* fallbackStream(): AsyncGenerator<string, void, undefined> {
+      yield JSON.stringify({ id: 'fb_ok', title: 'Fallback Song', artist: 'Other', duration: 200 });
+    }
+    const fallbackResults = await fetchAutoplayRecommendations(seed, {
+      limit: 1,
+      radioFetcher: vi.fn(async () => {
+        throw new Error('network error');
+      }),
+      mixLineStreamFactory: () => fallbackStream(),
+    });
+    expect(fallbackResults.map((t) => t.id)).toEqual(['yt_fb_ok']);
   });
 });

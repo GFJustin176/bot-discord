@@ -27,6 +27,7 @@ export interface CompactTrack {
   readonly locator: string;
   readonly webpageUrl?: string;
   readonly requestedBy?: string;
+  readonly albumId?: string;
 }
 
 // Formata duração em milissegundos para o padrão legível MM:SS ou HH:MM:SS.
