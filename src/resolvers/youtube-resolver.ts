@@ -10,7 +10,16 @@ import {
   runYtDlpWithCookiePriority,
   streamProcessLines,
 } from '../utils/process-runner.js';
-import { searchYoutubeMusic, selectBestInnerTubeCandidate } from './ytmusic-innertube.js';
+import {
+  fetchYoutubeMusicRadio,
+  searchYoutubeMusic,
+  selectBestInnerTubeCandidate,
+} from './ytmusic-innertube.js';
+
+function extractYoutubeVideoId(url: string): string | undefined {
+  const match = /(?:[?&]v=|youtu\.be\/|\/shorts\/)([a-zA-Z0-9_-]{11})/.exec(url);
+  return match?.[1];
+}
 
 interface YtDlpJsonItem {
   readonly id?: string;
@@ -116,8 +125,8 @@ export async function* chunkPlaylistStream(
 }
 
 /**
- * Resolve uma única faixa ou busca textual priorizando InnerTube WEB_REMIX (buscas textuais)
- * e recorrendo ao yt-dlp com prioridade --no-cookies como fallback.
+ * Resolve uma única faixa ou busca textual priorizando InnerTube WEB_REMIX (buscas textuais
+ * e links diretos de vídeo) e recorrendo ao yt-dlp com --js-runtimes node como fallback.
  */
 export async function resolveSingleYoutubeTrack(
   queryOrUrl: string,
@@ -126,12 +135,39 @@ export async function resolveSingleYoutubeTrack(
   signal?: AbortSignal,
   processRunner = runProcessToBuffer,
   searchImpl?: typeof searchYoutubeMusic,
+  radioImpl?: typeof fetchYoutubeMusicRadio,
 ): Promise<CompactTrack> {
   const isUrl = queryOrUrl.startsWith('http://') || queryOrUrl.startsWith('https://');
+  const useDefaultInnerTube = processRunner === runProcessToBuffer;
+
+  // Para links diretos do YouTube/YT Music, resolve metadados via InnerTube (~700ms, sem cookies).
+  const activeRadio = radioImpl ?? (useDefaultInnerTube ? fetchYoutubeMusicRadio : undefined);
+  if (isUrl && activeRadio) {
+    const videoId = extractYoutubeVideoId(queryOrUrl);
+    if (videoId) {
+      try {
+        const radio = await activeRadio(videoId, { targetSource: source, signal });
+        const expectedPrefix = source === 'ytmusic' ? 'ytm' : 'yt';
+        const matched = radio.items.find(
+          (item) => item.track.id === `${expectedPrefix}_${videoId}`,
+        );
+        if (matched) {
+          return {
+            ...matched.track,
+            requestedBy,
+          };
+        }
+      } catch {
+        if (signal?.aborted) {
+          throw new Error('Resolução cancelada via AbortSignal.');
+        }
+        // Fallback automático para yt-dlp abaixo.
+      }
+    }
+  }
 
   // Aciona busca rápida via InnerTube quando não há runner customizado injetado (ou quando searchImpl é explícito).
-  const activeSearch =
-    searchImpl ?? (processRunner === runProcessToBuffer ? searchYoutubeMusic : undefined);
+  const activeSearch = searchImpl ?? (useDefaultInnerTube ? searchYoutubeMusic : undefined);
 
   if (!isUrl && activeSearch) {
     try {
@@ -175,6 +211,8 @@ export async function resolveSingleYoutubeTrack(
 
   const baseArgs = [
     '--ignore-config',
+    '--js-runtimes',
+    'node',
     '--dump-single-json',
     '--no-playlist',
     '--flat-playlist',
@@ -183,17 +221,36 @@ export async function resolveSingleYoutubeTrack(
     target,
   ];
 
-  const buffer = await runYtDlpWithCookiePriority(
-    ytdlpPath,
-    baseArgs,
-    ytdlpCookieArgs,
-    {
-      signal,
-      timeoutMs: 20_000,
-      maxBytes: 5 * 1024 * 1024,
-    },
-    processRunner,
-  );
+  const runOptions = {
+    signal,
+    timeoutMs: 20_000,
+    maxBytes: 5 * 1024 * 1024,
+  };
+
+  let buffer: Buffer;
+  try {
+    buffer = await runYtDlpWithCookiePriority(
+      ytdlpPath,
+      baseArgs,
+      ytdlpCookieArgs,
+      runOptions,
+      processRunner,
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (signal?.aborted || !/requested format is not available/i.test(message)) {
+      throw err;
+    }
+    // Metadados não exigem resolução de formato de vídeo/áudio; retenta ignorando erro de formato.
+    const noFormatArgs = ['--ignore-no-formats-error', ...baseArgs];
+    buffer = await runYtDlpWithCookiePriority(
+      ytdlpPath,
+      noFormatArgs,
+      ytdlpCookieArgs,
+      runOptions,
+      processRunner,
+    );
+  }
 
   const text = buffer.toString('utf-8').trim();
   const parsed = JSON.parse(text) as YtDlpJsonItem & { entries?: YtDlpJsonItem[] };
